@@ -58,14 +58,24 @@ def make_scrollable_area(parent, *, horizontal: bool = False, padding: int = 0):
         canvas.itemconfigure(window_id, width=width)
     canvas.bind("<Configure>", _on_canvas_configure)
 
+    # bind_all stays active while the pointer is over widgets INSIDE the body
+    # too -- so without this check, wheeling over a nested Treeview (the steps
+    # list) scrolled both it and this whole area at once.
+    def _scrolls_itself(widget) -> bool:
+        return isinstance(widget, (ttk.Treeview, tk.Listbox, tk.Text)) or (
+            isinstance(widget, tk.Canvas) and widget is not canvas)
+
     def _on_mousewheel(event):
-        canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+        if not _scrolls_itself(event.widget):
+            canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
 
     def _on_mousewheel_linux(event):
-        canvas.yview_scroll(-1 if event.num == 4 else 1, "units")
+        if not _scrolls_itself(event.widget):
+            canvas.yview_scroll(-1 if event.num == 4 else 1, "units")
 
     def _on_shift_mousewheel(event):
-        canvas.xview_scroll(int(-1 * (event.delta / 120)), "units")
+        if not _scrolls_itself(event.widget):
+            canvas.xview_scroll(int(-1 * (event.delta / 120)), "units")
 
     def _bind_wheel(_event):
         canvas.bind_all("<MouseWheel>", _on_mousewheel)

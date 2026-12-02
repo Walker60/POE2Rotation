@@ -211,6 +211,12 @@ class _FullscreenPickerOverlay(tk.Toplevel):
                 self._on_raw_mouse_release(x, y)
         except Exception as e:
             log.warning(f"calibration overlay: raw mouse poll failed: {e}")
+        if self._finished:
+            # A raw release above may have just finished (and destroyed) this
+            # overlay -- _finish's after_cancel only cancelled the callback that
+            # was already running, so rescheduling here would leak a 30Hz loop
+            # (and its full-screen image) forever.
+            return
         self._input_poll_id = self.after(_INPUT_POLL_MS, self._poll_linux_input)
 
     def _on_raw_mouse_press(self, x, y):

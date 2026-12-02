@@ -25,6 +25,8 @@ STATUS_RESETTING = "resetting"
 
 _INTERRUPT_POLL_S = 0.1   # how often pause/reset/focus waits recheck for a stop/reset/pause request
 _FIRE_GATE_POLL_S = 0.05  # how often _wait_for_fire_gate rechecks a "fire" condition with timeout_ms set
+_IDLE_PASS_FLOOR_S = 0.05  # minimum wait before repeating a pass that pressed/slept nothing at all
+                            # (e.g. every step's conditions unmet) -- see _run
 
 
 class RotationRunner:
@@ -75,6 +77,11 @@ class RotationRunner:
         # keep looping past its normal single pass, exactly like a "loop" rotation
         # does unconditionally. Meaningless for "loop" mode, which never consults it.
         self._hold_active = False
+        # Set by _fire_repeats/_sleep_delay whenever a pass actually pressed a key or
+        # waited a nonzero delay; cleared at the start of each pass. A pass that did
+        # neither (every step skipped -- conditions unmet, disabled, unbound) would
+        # otherwise repeat with zero delay, so _run imposes _IDLE_PASS_FLOOR_S instead.
+        self._pass_did_work = False
 
     @property
     def is_running(self) -> bool:
@@ -204,6 +211,7 @@ class RotationRunner:
             while True:
                 if self._stop_requested:
                     break
+                self._pass_did_work = False
                 completed = self._run_once(resume_index)
                 # A genuine stop() always wins over a reset()/pause() that happened to
                 # arrive around the same instant -- all three share the same stop_event
@@ -225,7 +233,10 @@ class RotationRunner:
                         break  # a genuine stop() arrived during the reset delay
                     continue
                 if self._pause_requested:
-                    self._pause_requested = False
+                    # _pause_requested is cleared inside _do_pause, only AFTER _paused is
+                    # set -- clearing it here would open a window where neither flag is
+                    # set, and a second pause() landing in it would re-set _stop_event
+                    # (making _do_pause's waits spin) and queue a second pause behind this one.
                     resume_index = self._current_path
                     self._stop_event.clear()
                     if self._do_pause():
@@ -241,6 +252,12 @@ class RotationRunner:
                 should_repeat = self.rotation.mode == "loop" or (self._hold_active and not self._is_fireless())
                 if not completed or not should_repeat:
                     break
+                if not self._pass_did_work:
+                    # Nothing fired or slept this pass -- without a floor here, a rotation
+                    # whose every step is currently being skipped would spin a CPU core
+                    # (and flood Activity) repeating instantly. An interrupt during this
+                    # wait is handled by the next iteration's usual flag checks.
+                    self._stop_event.wait(timeout=_IDLE_PASS_FLOOR_S)
                 self._lap_count += 1
                 lap_seconds = time.perf_counter() - self._lap_started_at
                 self._lap_started_at = time.perf_counter()
@@ -274,6 +291,7 @@ class RotationRunner:
         log.info(f"[{self.rotation.name}] paused ({self.rotation.pause_mode})")
         self._notify_activity(f"Paused ({self.rotation.pause_mode})")
         self._paused.set()
+        self._pause_requested = False  # only now -- see _run's pause branch
         self._notify(STATUS_PAUSED)
         try:
             if self.rotation.pause_mode == "toggle":
@@ -555,6 +573,8 @@ class RotationRunner:
         delay = condition_delay if condition_delay is not None else step.delay_ms
         if step.jitter_ms:
             delay += random.uniform(-step.jitter_ms, step.jitter_ms)
+        if delay > 0:
+            self._pass_did_work = True
         return not self._stop_event.wait(timeout=max(0, delay) / 1000)
 
     def _fire_repeats(self, step: Step, hold_condition: Optional[Union[Condition, SkillConditionGroup]]) -> bool:
@@ -577,6 +597,8 @@ class RotationRunner:
         # is shared by stop()/reset()/pause(), and the guard just above already
         # bails out before this line for exactly that race.
         self._step_last_fired[id(step)] = time.perf_counter()
+        if step.key:
+            self._pass_did_work = True
         repeat = max(1, step.repeat_count)
         condition_hold = _condition_override(hold_condition, "hold_ms")
         base_hold = condition_hold if condition_hold is not None else step.hold_ms
@@ -635,10 +657,9 @@ class RotationManager:
             runner.start()
         elif runner.rotation.mode == "loop":
             runner.stop()
-        # running + mode == "once": ignore, no overlapping duplicate runs -- but note
-        # this is also where an OS key-repeat's extra key-down events land while the
-        # trigger hotkey is held, which is exactly what keeps a hold in progress (see
-        # trigger_released below) from being mistaken for a fresh press.
+        # running + mode == "once": ignore, no overlapping duplicate runs. (OS
+        # key-repeat never reaches here -- HotkeyManager swallows repeated
+        # key-downs while a key stays held; see hotkeys._register_action_key.)
 
     def trigger_released(self, name: str):
         """Called when a rotation's trigger hotkey is physically released --
@@ -679,8 +700,19 @@ class RotationManager:
             runner.pause()
 
     def stop_all(self):
-        for runner in self._runners.values():
+        for runner in list(self._runners.values()):
             runner.stop()
+
+    def join_all(self, timeout_s: float = 1.0):
+        """Waits (up to timeout_s in total) for every runner thread to actually
+        finish -- stop() only signals, and a runner mid-hold releases its key in
+        its own thread's finally block. Called on shutdown/restart so the process
+        never exits with a synthesized key or button still held down."""
+        deadline = time.perf_counter() + timeout_s
+        for runner in list(self._runners.values()):
+            thread = runner._thread
+            if thread is not None and thread.is_alive():
+                thread.join(max(0.0, deadline - time.perf_counter()))
 
     def status(self, name: str) -> str:
         return self._status.get(name, STATUS_IDLE)

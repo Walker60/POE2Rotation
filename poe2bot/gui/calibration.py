@@ -116,8 +116,23 @@ class CalibrationMixin:
 
         def capture_fn():
             self.withdraw()
-            self.after(_HIDE_WINDOW_DELAY_MS, lambda: self._open_region_capture_overlay(on_use, default_confidence))
+            self.after(_HIDE_WINDOW_DELAY_MS, lambda: self._open_overlay_or_restore(
+                lambda: self._open_region_capture_overlay(on_use, default_confidence)))
         self._await_grab_hotkey_or_capture_now(capture_fn)
+
+    def _open_overlay_or_restore(self, open_fn):
+        """Runs one of the _open_*_overlay methods below, which take a
+        full-screen screenshot and build the overlay while the main window is
+        withdrawn. If either step raises (an X11/XWayland grab error, a size
+        mismatch), bring the main window back and say why -- otherwise it
+        stays hidden with no overlay, and on the windowed build the only way
+        out is killing the process."""
+        try:
+            open_fn()
+        except Exception as e:
+            log.exception("calibration overlay failed to open")
+            self.deiconify()
+            messagebox.showerror("Calibration failed", f"Could not capture the screen:\n{e}")
 
     def _open_region_capture_overlay(self, on_use, default_confidence=_DEFAULT_CONFIDENCE):
         bounds, captured_image = self._capture_full_screen_for_overlay()
@@ -266,8 +281,8 @@ class CalibrationMixin:
 
         def capture_fn():
             self.withdraw()
-            self.after(_HIDE_WINDOW_DELAY_MS,
-                       lambda: self._open_search_area_overlay(filename, region, confidence, on_use))
+            self.after(_HIDE_WINDOW_DELAY_MS, lambda: self._open_overlay_or_restore(
+                lambda: self._open_search_area_overlay(filename, region, confidence, on_use)))
         self._await_grab_hotkey_or_capture_now(capture_fn)
 
     def _open_search_area_overlay(self, filename, region, confidence, on_use):
@@ -307,7 +322,8 @@ class CalibrationMixin:
 
         def capture_fn():
             self.withdraw()
-            self.after(_HIDE_WINDOW_DELAY_MS, lambda: self._open_point_capture_overlay(on_use, default_confidence))
+            self.after(_HIDE_WINDOW_DELAY_MS, lambda: self._open_overlay_or_restore(
+                lambda: self._open_point_capture_overlay(on_use, default_confidence)))
         self._await_grab_hotkey_or_capture_now(capture_fn)
 
     def _open_point_capture_overlay(self, on_use, default_confidence=_DEFAULT_CONFIDENCE):
@@ -506,11 +522,11 @@ class CalibrationMixin:
         """No-op if Settings has never been opened this session (it's
         created lazily -- see self.settings_window's own comment in
         __init__) -- there's nothing to disable if it doesn't exist yet."""
-        if self.settings_window is not None:
+        if self.settings_window is not None and self.settings_window.winfo_exists():
             self.settings_window.set_screen_grab_buttons_enabled(enabled)
 
     def _refresh_screen_grab_settings_label(self):
-        if self.settings_window is not None:
+        if self.settings_window is not None and self.settings_window.winfo_exists():
             self.settings_window.refresh_screen_grab_label()
 
     def _on_bind_screen_grab_hotkey_clicked(self):

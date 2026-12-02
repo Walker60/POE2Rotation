@@ -1,5 +1,6 @@
 import os
 import queue
+import subprocess
 import sys
 import threading
 import time
@@ -8,7 +9,7 @@ from tkinter import ttk
 
 import keyboard
 
-from poe2bot import app_state, config, controller, storage
+from poe2bot import app_state, config, controller, storage, updater
 from poe2bot.controller_input import peek_controller_reader
 from poe2bot.executor import RotationManager, STATUS_RUNNING
 from poe2bot.focus import reset_process_cache
@@ -131,6 +132,8 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         self._selected_step_core_snapshot = None
         self._autosave_suppress_depth = 0     # >0 while code (not the user) is populating a
                                                # tracked field -- see AutosaveMixin._autosave_suppressed
+        self._autosave_after_id = None        # pending debounced _autosave() call, or None --
+                                               # see AutosaveMixin._schedule_autosave
         self._steps_tree_render_order = []    # editing_steps order as of the last _refresh_steps_tree,
                                                # so a manual row collapse/expand can be re-attached to the
                                                # right Step object (by identity) even after a reorder
@@ -153,16 +156,14 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         self._selected_skill_group_ref = None  # the actual SkillConditionGroup object currently loaded
                                                 # into the Skill Condition Groups section's fields, or
                                                 # None -- mutually exclusive with _selected_group_ref
-        self._suppress_commit_on_select = False  # True only while _discard_selected_step_edits is
-                                                  # clearing the tree's selection itself, so that
-                                                  # doesn't get misread as "user navigated away" and
-                                                  # trigger an unwanted auto-commit (see there)
         self._section_collapse_overrides = {}  # id(step) -> {"conditions": bool}, in-session only
                                                 # (not persisted) manual override of the Conditions
                                                 # section's smart per-step default
         self._gate_editor_kind = None      # None/"condition"/"skill_group"/"rotation_group" -- whichever
                                             # kind the unified Conditions detail editor is currently
                                             # showing -- see GateEditorMixin, poe2bot/gui/gate_editor.py
+        self._gate_editor_obj = None       # the object the gate editor is currently showing -- see
+                                            # GateEditorMixin._apply_pending_gate_edits
         self._gate_editor_nested = False   # only meaningful when _gate_editor_kind == "condition"
         self.rotation_filter_var = tk.StringVar()  # substring filter for the rotation list
         self._rotation_filter_after_id = None  # pending debounced _refresh_rotation_tree() call, or
@@ -306,6 +307,11 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         new_device = self.active_device_var.get()
         if new_device == self.active_device:
             return
+        # Save any pending edit BEFORE swapping: flushed afterward (by the
+        # _load_rotation_into_form below), it would combine the form's pre-swap
+        # hotkey/steps with the already-swapped alt_* fields -- hotkey ==
+        # alt_hotkey, and the other device's keys lost.
+        self._flush_pending_autosave()
         self.active_device = new_device
         # Avoid swapping a step's key (or a rotation's hotkey) out from under
         # a RotationRunner mid-fire -- the object mutated below is the exact
@@ -502,7 +508,7 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         new_btns.pack(fill="x", pady=(4, 2))
         ttk.Button(new_btns, text="New Folder", command=self._new_folder).pack(
             side="left", expand=True, fill="x", padx=(0, 4))
-        ttk.Button(new_btns, text="New Rotation", command=self._new_rotation).pack(
+        ttk.Button(new_btns, text="New Rotation", command=self._on_new_rotation_clicked).pack(
             side="left", expand=True, fill="x")
 
         btns = ttk.Frame(left)
@@ -963,6 +969,14 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         if step_idx is None:
             return True  # a condition group's own header row is selected -- no step form pending
         existing = self._steps_list_for(group_path)[step_idx]
+        if existing is not self._selected_step_ref:
+            # The form isn't showing this step yet: <<TreeviewSelect>> arrives
+            # asynchronously, so right after a programmatic selection_set (Paste,
+            # drag-drop, Add...) the tree already points at the new row while the
+            # form still holds the previous step's values. Applying now would
+            # overwrite the new step with them. The select event repopulates the
+            # form momentarily; nothing is pending for this step until then.
+            return True
         step = self._read_step_form(
             conditions=existing.conditions, is_new_step=False,
             original_key=existing.key, alt_key=existing.alt_key, enabled=existing.enabled)
@@ -1003,11 +1017,11 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
     # ---- Start/Stop Hotkey: configuring which key/button it is (Settings) ---
 
     def _set_bot_toggle_settings_buttons_enabled(self, enabled: bool):
-        if self.settings_window is not None:
+        if self.settings_window is not None and self.settings_window.winfo_exists():
             self.settings_window.set_bot_toggle_buttons_enabled(enabled)
 
     def _refresh_bot_toggle_settings_label(self):
-        if self.settings_window is not None:
+        if self.settings_window is not None and self.settings_window.winfo_exists():
             self.settings_window.refresh_bot_toggle_label()
 
     def _on_bind_bot_toggle_hotkey_clicked(self):
@@ -1053,6 +1067,10 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         self.activity_window.deiconify()
         self.activity_window.lift()
         self.rotation_manager.trigger(self.editing_original_name)
+        # A button click has no physical key-up to report, so release the
+        # "hold" straight away -- otherwise a "once" rotation would treat this
+        # as a trigger held forever and keep repeating (see end_hold()).
+        self.rotation_manager.trigger_released(self.editing_original_name)
 
     # ---- status queue / thread bridge ----------------------------------------
 
@@ -1110,7 +1128,12 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
 
     def _on_view_logs_clicked(self):
         try:
-            os.startfile(config.LOGS_DIR)
+            os.makedirs(config.LOGS_DIR, exist_ok=True)
+            if sys.platform == "win32":
+                os.startfile(config.LOGS_DIR)
+            else:  # os.startfile is Windows-only
+                subprocess.Popen(["xdg-open", config.LOGS_DIR],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except OSError as e:
             messagebox.showerror("Could not open logs folder", str(e))
 
@@ -1145,39 +1168,66 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
     }
 
     def _poll_status_queue(self):
+        # Every item is dispatched in its own try, and the reschedule is in a
+        # finally: one handler raising (e.g. a capture result arriving after the
+        # Settings window it updates was closed) must never kill this loop --
+        # it's the only path for rotation status, Activity, every Bind capture,
+        # the Start/Stop and Screen Grab hotkeys, and updater results.
         try:
             while True:
-                name, payload = self.status_queue.get_nowait()
-                handler_name = self._CAPTURE_SENTINEL_HANDLERS.get(name)
-                if handler_name is not None:
-                    getattr(self, handler_name)(payload)
-                else:
-                    status = payload
-                    self._update_rotation_row_status(name)
-                    if status == STATUS_RUNNING:
-                        self._ensure_activity_window()
-                        self.activity_window.ensure_pane(name)
+                try:
+                    name, payload = self.status_queue.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    self._dispatch_status_item(name, payload)
+                except Exception:
+                    log.exception(f"status queue handler for {name!r} failed")
+            # Drained only after status_queue is fully drained above, so a
+            # rotation's pane (created on its STATUS_RUNNING status message) always
+            # exists by the time its own activity messages -- necessarily enqueued
+            # after that status change -- are processed.
+            while True:
+                try:
+                    name, message, ts = self.activity_queue.get_nowait()
+                except queue.Empty:
+                    break
+                try:
                     if self.activity_window is not None and self.activity_window.winfo_exists():
-                        self.activity_window.set_pane_state(name, status)
-        except queue.Empty:
-            pass
-        # Drained only after status_queue is fully drained above, so a
-        # rotation's pane (created on its STATUS_RUNNING status message) always
-        # exists by the time its own activity messages -- necessarily enqueued
-        # after that status change -- are processed.
-        try:
-            while True:
-                name, message, ts = self.activity_queue.get_nowait()
-                if self.activity_window is not None and self.activity_window.winfo_exists():
-                    self.activity_window.append(name, message, ts)
-        except queue.Empty:
-            pass
-        self.after(200, self._poll_status_queue)
+                        self.activity_window.append(name, message, ts)
+                except Exception:
+                    log.exception("activity window append failed")
+        finally:
+            self.after(200, self._poll_status_queue)
+
+    def _dispatch_status_item(self, name, payload):
+        handler_name = self._CAPTURE_SENTINEL_HANDLERS.get(name)
+        if handler_name is not None:
+            getattr(self, handler_name)(payload)
+            return
+        status = payload
+        self._update_rotation_row_status(name)
+        if status == STATUS_RUNNING:
+            self._ensure_activity_window()
+            self.activity_window.ensure_pane(name)
+        if self.activity_window is not None and self.activity_window.winfo_exists():
+            self.activity_window.set_pane_state(name, status)
 
     # ---- shutdown -------------------------------------------------------------
 
     def _on_close(self):
+        try:
+            if not self._confirm_leave_unsaveable_rotation():
+                return
+        except Exception:
+            # Never let a failed final save (disk full, file locked) make the
+            # window impossible to close.
+            log.exception("final autosave on close failed")
         self.rotation_manager.stop_all()
+        self.rotation_manager.join_all()  # let any mid-hold runner release its key before exit
         keyboard.unhook_all()
         controller.release_all()
+        # Windows only: an update downloaded this session whose "Restart now?"
+        # was declined gets swapped in once this process has exited.
+        updater.apply_staged_update_on_exit()
         self.destroy()

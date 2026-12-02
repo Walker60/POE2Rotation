@@ -71,6 +71,30 @@ def path_for(name: str, folder: str = "") -> str:
     return os.path.join(folder_dir_for(folder), f"{_slugify(name)}.json")
 
 
+def move_folder_remainder(old_folder: str, new_folder: str) -> None:
+    """After every rotation in old_folder (and its subfolders) has been moved
+    to new_folder, carries over whatever directory structure is still left
+    under the old path -- only empty folders by then -- and removes it from
+    the old location. Best-effort: an OSError just leaves the old directory."""
+    old_dir = folder_dir_for(old_folder)
+    new_dir = folder_dir_for(new_folder)
+    old_norm, new_norm = os.path.normcase(old_dir), os.path.normcase(new_dir)
+    if not os.path.isdir(old_dir) or old_norm == new_norm or new_norm.startswith(old_norm + os.sep):
+        return  # (renaming into its own subfolder would make the walk below chase its own copies)
+    try:
+        for dirpath, _dirnames, _filenames in os.walk(old_dir):
+            rel = os.path.relpath(dirpath, old_dir)
+            os.makedirs(os.path.normpath(os.path.join(new_dir, rel)), exist_ok=True)
+        # Bottom-up, removing only directories that are actually empty, so a
+        # stray non-rotation file is never deleted along with them.
+        for dirpath, _dirnames, _filenames in os.walk(old_dir, topdown=False):
+            if not os.listdir(dirpath):
+                os.rmdir(dirpath)
+    except OSError:
+        return
+    _prune_empty_dirs(old_folder)
+
+
 def _iter_rotation_files():
     """Yield (path, folder) for every rotation JSON file under ROTATIONS_DIR,
     at any depth. `folder` is its location relative to ROTATIONS_DIR joined

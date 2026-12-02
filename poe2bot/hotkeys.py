@@ -77,6 +77,28 @@ CONTROLLER_DISPLAY_NAMES = {
 }
 
 
+def _keyboard_event_matcher(key: str):
+    """A predicate telling whether a keyboard event is for `key`. Matches on
+    the event's name OR its scan code: on Windows the `keyboard` library
+    reports the *shifted* name while Shift is held ('1' arrives as '!', 'a'
+    as 'A'), so a pure name comparison would miss presses made while holding
+    Shift -- and, worse, a release made after pressing Shift, leaving a held
+    "once" rotation looping with no key-up ever recognized. Keypad events are
+    excluded from the scan-code path, since numpad keys share scan codes with
+    the arrow/navigation cluster."""
+    try:
+        scan_codes = frozenset(keyboard.key_to_scan_codes(key))
+    except (ValueError, KeyError):
+        scan_codes = frozenset()
+
+    def matches(event) -> bool:
+        if event.name == key:
+            return True
+        return (event.scan_code in scan_codes
+                and not getattr(event, "is_keypad", False))
+    return matches
+
+
 def classify(hotkey) -> str:
     """Which input device `hotkey` refers to: "mouse", "controller", or
     "keyboard" (the fallback for any plain key name). Single source of
@@ -156,6 +178,11 @@ class HotkeyManager:
         rotation-scoped key uses keyboard.hook()/mouse.on_button() instead
         (see _register_action_key), so this can't accidentally drop one of
         those."""
+        # Validate before touching the live registration: a bad name would
+        # otherwise unhook the working panic key, then fail to register the
+        # new one -- leaving no panic key at all, and making every later
+        # enable_all() raise too.
+        keyboard.parse_hotkey(new_panic_key)  # raises ValueError for an unknown key name
         if self._enabled:
             keyboard.unhook_all_hotkeys()
         self._panic_key = new_panic_key
@@ -280,6 +307,9 @@ class HotkeyManager:
         all wrap keyboard.hook()/mouse.on_button() directly rather than
         keyboard.add_hotkey(), which assumes one callback per key combo.
 
+        Keyboard registrations ignore auto-repeat and match by scan code as
+        well as name -- see _keyboard_event_matcher.
+
         `on_up` is optional and, today, only ever passed for a trigger key
         (see RotationManager.trigger_released's docstring for why a rotation
         needs to know when its trigger is physically released, not just
@@ -305,18 +335,28 @@ class HotkeyManager:
                 up_handler = (button, on_controller_up)
             handlers[rotation_name] = ("controller", (button, on_controller_down), up_handler)
         else:
-            def on_key_event(event, cb=on_down, key=action_key):
-                if event.event_type == keyboard.KEY_DOWN and event.name == key:
-                    cb()
+            matches = _keyboard_event_matcher(action_key)
+            held = [False]
+
+            # One hook for both edges. `held` swallows the OS's auto-repeat
+            # KEY_DOWNs while the key stays down -- without it, holding a Loop
+            # rotation's trigger past the repeat delay would toggle it off and
+            # on again, and holding a toggle-mode pause key would pause then
+            # immediately unpause.
+            def on_key_event(event, cb_down=on_down, cb_up=on_up):
+                if not matches(event):
+                    return
+                if event.event_type == keyboard.KEY_DOWN:
+                    if held[0]:
+                        return
+                    held[0] = True
+                    cb_down()
+                elif event.event_type == keyboard.KEY_UP:
+                    was_held, held[0] = held[0], False
+                    if was_held and cb_up:
+                        cb_up()
             keyboard.hook(on_key_event)
-            up_handler = None
-            if on_up:
-                def on_key_up_event(event, cb=on_up, key=action_key):
-                    if event.event_type == keyboard.KEY_UP and event.name == key:
-                        cb()
-                keyboard.hook(on_key_up_event)
-                up_handler = on_key_up_event
-            handlers[rotation_name] = ("keyboard", on_key_event, up_handler)
+            handlers[rotation_name] = ("keyboard", on_key_event, None)
 
     def _unregister_action_key(self, handlers: dict, rotation_name: str):
         entry = handlers.pop(rotation_name, None)
@@ -341,7 +381,14 @@ class HotkeyManager:
     def _register_panic_key(self):
         # Always a keyboard key (config.PANIC_KEY, default 'f12') -- kept keyboard-only
         # since it's a fixed reserved key, not something the user rebinds to a mouse button.
-        keyboard.add_hotkey(self._panic_key, self._rotation_manager.stop_all)
+        try:
+            keyboard.add_hotkey(self._panic_key, self._rotation_manager.stop_all)
+        except ValueError:
+            # A bad saved/env value must never leave the app with no panic key,
+            # nor make startup or every enable_all() raise -- fall back to f12.
+            log.error(f"panic key '{self._panic_key}' is not a recognized key name; using 'f12' instead")
+            self._panic_key = "f12"
+            keyboard.add_hotkey(self._panic_key, self._rotation_manager.stop_all)
 
     def bind(self, hotkey: str, rotation_name: str):
         """Bind `rotation_name` to `hotkey`. Multiple rotations may be bound to
@@ -431,9 +478,15 @@ class HotkeyManager:
             for keys, handlers, _, _ in self._action_key_specs():
                 for rotation_name in list(keys.keys()):
                     self._unregister_action_key(handlers, rotation_name)
+        # The Start/Stop Hotkey is live regardless of _enabled, so suspend it
+        # too -- otherwise pressing it in order to bind it somewhere else would
+        # also toggle the bot.
+        self._unregister_action_key(self._bot_toggle_handlers, "toggle")
         try:
             yield
         finally:
+            if "toggle" not in self._bot_toggle_handlers:  # set_bot_toggle_hotkey may have re-registered it meanwhile
+                self._register_bot_toggle_key()
             if self._enabled:
                 for keys, handlers, action_fn, release_fn in self._action_key_specs():
                     for rotation_name, key in keys.items():

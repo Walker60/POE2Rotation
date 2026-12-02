@@ -28,7 +28,7 @@ _enable_dpi_awareness()
 
 from tkinter import messagebox
 
-from poe2bot import updater
+from poe2bot import log_setup, updater
 from poe2bot.gui import App
 from poe2bot.log_setup import get_logger
 
@@ -40,9 +40,9 @@ def main():
     # all, or nothing left over), so it's safe to call unconditionally
     # before the app itself starts.
     updater.cleanup_stale_update()
-    try:
-        log = get_logger()
-    except OSError as e:
+    log = get_logger()
+    e = log_setup.file_logging_error
+    if e is not None:
         messagebox.showerror(
             "Failed to start",
             "Could not set up logging (the logs folder or log file may be unwritable, "

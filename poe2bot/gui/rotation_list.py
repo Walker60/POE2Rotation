@@ -4,7 +4,7 @@ import os
 import tkinter as tk
 from tkinter import filedialog
 
-from poe2bot import app_state, storage
+from poe2bot import storage
 from poe2bot.hotkeys import display_name
 from poe2bot.models import Rotation, folder_path_problem, folder_in_scope
 from poe2bot.gui import dialogs as messagebox
@@ -157,11 +157,26 @@ class RotationListMixin:
         # without this guard, that would reload the whole form (wiping the
         # current tree selection/mid-edit state) on every single keystroke.
         if name is not None and name in self.rotations and name != self.editing_original_name:
+            if not self._confirm_leave_unsaveable_rotation():
+                # Put the selection back on what the form still shows (a no-op
+                # reload when it re-fires, thanks to the guard above).
+                with self._autosave_suppressed():
+                    current = f"rotation:{self.editing_original_name}"
+                    if self.editing_original_name and self.rotation_tree.exists(current):
+                        self.rotation_tree.selection_set(current)
+                    else:
+                        self.rotation_tree.selection_remove(*self.rotation_tree.selection())
+                return
             self._load_rotation_into_form(self.rotations[name])
 
     def _on_rotation_tree_right_click(self, event):
         item_id = self.rotation_tree.identify_row(event.y)
-        menu = tk.Menu(self, tearoff=0)
+        # One reused menu, emptied each time -- a fresh tk.Menu per right-click
+        # was never destroyed, so they piled up over a session.
+        menu = getattr(self, "_rotation_context_menu", None)
+        if menu is None:
+            menu = self._rotation_context_menu = tk.Menu(self, tearoff=0)
+        menu.delete(0, "end")
         item_specific = True
         if item_id.startswith("folder:"):
             self.rotation_tree.selection_set(item_id)
@@ -248,6 +263,11 @@ class RotationListMixin:
             if rotation.name == self.editing_original_name:
                 self.folder_var.set(new_folder)
             self._reconcile_hotkey_scope(rotation, was_active)
+        # Whatever's left under the old path holds no rotations (an empty
+        # folder made with New Folder, or empty subfolders) -- move that too,
+        # or the rename is a no-op for an empty folder and leaves the old
+        # path showing in the tree.
+        storage.move_folder_remainder(folder_path, new_path)
         self._persist_app_state()
         self._refresh_rotation_tree()
 
@@ -292,6 +312,11 @@ class RotationListMixin:
         self._refresh_rotation_tree()
 
     def _load_rotation_into_form(self, rotation: Rotation):
+        # Flushed before anything else below overwrites editing_original_name/
+        # editing_steps/etc -- a keystroke made just before switching rotations
+        # would otherwise sit in AutosaveMixin's debounce window and never get
+        # saved at all once this call repoints the form at `rotation` instead.
+        self._flush_pending_autosave()
         # Wrapped in _autosave_suppressed() -- every .set() below is code
         # populating the form from `rotation`, not the user editing it, and
         # must never misfire an autosave onto whatever rotation was open a
@@ -314,9 +339,30 @@ class RotationListMixin:
             self.pause_key_label_var.set(display_name(rotation.pause_key))
             self.pause_mode_var.set(rotation.pause_mode)
             self.pause_duration_var.set(str(rotation.pause_duration_ms))
+            # The steps tree still holds the PREVIOUS rotation's rows (and
+            # selection) until _refresh_steps_tree below -- clear the selection
+            # first, or _reset_step_core_fields' Disable/Enable Step refresh
+            # resolves an old row's index against the new editing_steps
+            # (IndexError when the new rotation has fewer steps, a wrong step
+            # otherwise).
+            self.tree.selection_remove(*self.tree.selection())
             self._reset_step_core_fields()
             self._refresh_steps_tree()
+            # Any inline error belonged to the rotation being left, not this one.
+            self._clear_rotation_form_error()
         self._update_title()
+        # The flush above can itself trigger _refresh_rotation_tree() (if the
+        # flushed edit changed the PREVIOUS rotation's own name/folder/enabled/
+        # hotkey -- see _persist_rotation_to_disk), which reselects whatever
+        # rotation that flush just saved -- undoing the tree's own click
+        # handling that's what got `rotation` selected in the first place.
+        # Reassert the row that's actually loaded now, so the tree's
+        # selection always agrees with what the form is showing. No-op for a
+        # brand new, never-saved rotation (e.g. New Rotation), which has no
+        # row of its own yet.
+        item_id = f"rotation:{rotation.name}"
+        if self.rotation_tree.exists(item_id) and self.rotation_tree.selection() != (item_id,):
+            self.rotation_tree.selection_set(item_id)
 
     def _new_rotation(self):
         # Delegates field-population to _load_rotation_into_form via a fresh,
@@ -360,15 +406,22 @@ class RotationListMixin:
             self.rotation_tree.see(item_id)
             self.rotation_tree.selection_set(item_id)
 
+    def _on_new_rotation_clicked(self):
+        if self._confirm_leave_unsaveable_rotation():
+            self._new_rotation()
+
     def _copy_rotation(self):
         name = self._selected_rotation_name()
         if name is None:
             messagebox.showinfo("No rotation selected", "Select a rotation in the list first.")
             return
+        if not self._confirm_leave_unsaveable_rotation():
+            return
         original = self.rotations[name]
         duplicate = Rotation(
             name=self._unique_rotation_name(f"{original.name} (copy)"),
             mode=original.mode,
+            enabled=original.enabled,  # a copy of a disabled rotation must not go live on its own
             hotkey=None,  # can't share the original's hotkey -- bind a new one before saving
             alt_hotkey=None,  # same reasoning as hotkey=None above
             cancel_key=original.cancel_key,  # cancel/reset/pause keys CAN be shared, so these carry over as-is
@@ -406,6 +459,11 @@ class RotationListMixin:
                 f"Delete '{name}'? Right-click > Restore Last Deleted can bring it back, but only until "
                 "you delete something else.", danger=True):
             return
+        # Discarded, not flushed -- name is about to be popped/trashed below, and
+        # _new_rotation()'s own _load_rotation_into_form call further down would
+        # otherwise flush a pending debounced edit straight back onto disk under
+        # this same (just-deleted) name, silently undoing the delete.
+        self._discard_pending_autosave()
         rotation = self.rotations.pop(name)
         self._clear_rotation_hotkeys(name)
         self.rotation_manager.unload(name)
@@ -418,12 +476,26 @@ class RotationListMixin:
         pending = storage.peek_trashed_rotation()
         if pending is None:
             return  # the menu item is disabled in this state -- shouldn't be reachable
-        if pending.name in self.rotations and self.rotations[pending.name].folder == pending.folder:
+        # Rotations are keyed by name everywhere (self.rotations, the runner,
+        # hotkey bindings), so a same-named rotation in ANY folder blocks the
+        # restore -- it would otherwise be silently replaced in memory while its
+        # hotkeys stayed bound. And a different name that maps to the same file
+        # ("Fire Ball" vs "Fire-Ball") would have its file overwritten on disk.
+        if pending.name in self.rotations:
+            existing = self.rotations[pending.name]
             messagebox.showerror(
                 "Cannot restore",
                 f"A rotation named '{pending.name}' already exists in "
-                f"'{pending.folder or '(ungrouped)'}' -- rename or move it out of the way first.")
+                f"'{existing.folder or '(ungrouped)'}' -- rename it first.")
             return
+        pending_path = os.path.normcase(os.path.normpath(storage.path_for(pending.name, pending.folder)))
+        for other in self.rotations.values():
+            if os.path.normcase(os.path.normpath(storage.path_for(other.name, other.folder))) == pending_path:
+                messagebox.showerror(
+                    "Cannot restore",
+                    f"'{pending.name}' would save to the same file as '{other.name}' in "
+                    f"'{other.folder or '(ungrouped)'}' -- rename or move that one first.")
+                return
         restored = storage.restore_last_trashed()
         self.rotations[restored.name] = restored
         self.rotation_manager.load(restored)

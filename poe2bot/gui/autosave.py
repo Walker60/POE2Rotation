@@ -4,21 +4,35 @@ from contextlib import contextmanager
 from typing import Optional
 
 from poe2bot import storage
+from poe2bot.gui import dialogs as messagebox
 from poe2bot.hotkeys import display_name
+from poe2bot.log_setup import get_logger
 from poe2bot.models import Rotation, validate_rotation
 
 
+log = get_logger()
+
+_AUTOSAVE_DEBOUNCE_MS = 300  # batches a tracked field's rapid-fire edits (typing, an OS
+                             # key-repeat) into one _autosave() after the user pauses,
+                             # instead of paying for a full deepcopy + validate + atomic
+                             # disk write on every single keystroke -- see _schedule_autosave
+
+
 class AutosaveMixin:
-    """Every field/structural change reaches disk immediately -- no Save/
-    Update buttons anywhere. `_autosave_on_change(var)` wires a Tk variable
-    so any change to it (typing, a Radiobutton/Combobox selection, a
-    Checkbutton toggle) calls `_autosave()`, unless the change is happening
-    while `_autosave_suppressed()` is active -- used by every place that
-    *programmatically* repopulates a field from a Step/Condition/
-    ConditionGroup/Rotation object (switching the selected step, loading a
-    different rotation, blanking the form) rather than the user actually
-    editing something, so that repopulating never misfires an autosave onto
-    whatever was selected a moment ago. Mixed into App (see
+    """Every field/structural change reaches disk with no Save/Update
+    buttons anywhere. `_autosave_on_change(var)` wires a Tk variable so any
+    change to it (typing, a Radiobutton/Combobox selection, a Checkbutton
+    toggle) schedules a debounced `_autosave()` (see `_schedule_autosave`),
+    unless the change is happening while `_autosave_suppressed()` is active
+    -- used by every place that *programmatically* repopulates a field from
+    a Step/Condition/ConditionGroup/Rotation object (switching the selected
+    step, loading a different rotation, blanking the form) rather than the
+    user actually editing something, so that repopulating never misfires an
+    autosave onto whatever was selected a moment ago. A structural change
+    (Add/Remove/Move/drag/paste/recalibrate) calls `_autosave()` directly
+    instead, bypassing the debounce -- each of those is already one
+    discrete user action, not a rapid-fire stream of them, so it should
+    still reach disk immediately like it always has. Mixed into App (see
     poe2bot/gui/app.py) -- freely calls into StepEditorMixin/
     ConditionsMixin/ConditionGroupsMixin/RotationListMixin/HotkeysMixin
     methods, the same cross-mixin pattern every other mixin here already
@@ -35,24 +49,68 @@ class AutosaveMixin:
     def _autosave_on_change(self, var):
         def on_write(*_args):
             if not self._autosave_suppress_depth:
-                self._autosave()
+                self._schedule_autosave()
         var.trace_add("write", on_write)
 
+    def _schedule_autosave(self):
+        """Reschedules (cancelling whatever was already pending) a single
+        _autosave() call _AUTOSAVE_DEBOUNCE_MS from now -- typing several
+        characters in a row keeps pushing this back so only the last one in
+        a burst actually runs, exactly like RotationListMixin's own filter
+        debounce (_on_rotation_filter_key_release)."""
+        if self._autosave_after_id is not None:
+            self.after_cancel(self._autosave_after_id)
+        self._autosave_after_id = self.after(_AUTOSAVE_DEBOUNCE_MS, self._run_scheduled_autosave)
+
+    def _run_scheduled_autosave(self):
+        self._autosave_after_id = None
+        self._autosave()
+
+    def _discard_pending_autosave(self):
+        """Drops a pending debounced save without running it -- for a caller
+        about to invalidate whatever it would have written, where actually
+        running it would just resurrect stale data (e.g.
+        RotationListMixin._delete_rotation, right before trashing the very
+        rotation a pending save still targets -- running it there would
+        silently recreate the file trash_rotation just moved aside).
+        Contrast _flush_pending_autosave, which runs it instead. A no-op if
+        nothing is currently scheduled."""
+        if self._autosave_after_id is not None:
+            self.after_cancel(self._autosave_after_id)
+            self._autosave_after_id = None
+
+    def _flush_pending_autosave(self):
+        """Runs a pending debounced save right now instead of waiting out
+        the rest of _AUTOSAVE_DEBOUNCE_MS -- called right before switching
+        which rotation is loaded into the form (_load_rotation_into_form)
+        or closing the app (App._on_close), so a keystroke made just before
+        either is never silently lost to a debounce window that never gets
+        to fire. A no-op if nothing is currently scheduled."""
+        if self._autosave_after_id is not None:
+            self._discard_pending_autosave()
+            self._autosave()
+
     def _autosave(self) -> bool:
-        """The single entry point every tracked field's trace calls, and
-        every structural mutation (Add/Remove/Move/drag/paste/recalibrate)
-        calls directly. Always attempts both "apply the form onto whatever's
-        selected" steps -- at most one is ever relevant to whatever's
-        currently selected in the tree, the other no-ops via its own guard
-        clauses -- then persists the whole rotation. An apply that fails
-        (e.g. a currently-non-numeric Delay field, mid-edit) leaves
-        editing_steps holding the last *valid* state of that object --
-        exactly what still gets persisted below, so the invalid text stays
-        visible in its own widget with an inline error, but nothing invalid
-        ever reaches disk. Returns whether the save actually succeeded --
-        most callers (a var trace) ignore it, but a few (e.g.
-        App._on_test_run_clicked) need to know before acting on the
-        just-saved rotation."""
+        """The single entry point a tracked field's debounced trace
+        eventually reaches (see _run_scheduled_autosave/_flush_pending_autosave),
+        and every structural mutation (Add/Remove/Move/drag/paste/recalibrate)
+        calls directly. Drops any still-pending debounced call first -- a
+        structural mutation calling this directly makes one redundant, and
+        _run_scheduled_autosave/_flush_pending_autosave have already cleared
+        it themselves before ever reaching here -- so this is always safe to
+        call from anywhere without leaving a stale extra save scheduled.
+        Always attempts both "apply the form onto whatever's selected"
+        steps -- at most one is ever relevant to whatever's currently
+        selected in the tree, the other no-ops via its own guard clauses --
+        then persists the whole rotation. An apply that fails (e.g. a
+        currently-non-numeric Delay field, mid-edit) leaves editing_steps
+        holding the last *valid* state of that object -- exactly what still
+        gets persisted below, so the invalid text stays visible in its own
+        widget with an inline error, but nothing invalid ever reaches disk.
+        Returns whether the save actually succeeded -- most callers ignore
+        it, but a few (e.g. App._on_test_run_clicked) need to know before
+        acting on the just-saved rotation."""
+        self._discard_pending_autosave()
         self._apply_pending_step_edits()
         self._apply_pending_gate_edits()
         return self._persist_rotation_to_disk()
@@ -63,8 +121,9 @@ class AutosaveMixin:
         Rotation" button (App._save_rotation). Any problem (invalid
         fields, a name collision, the trigger hotkey being the panic key)
         is shown inline via rotation_form_error_label instead of a blocking
-        dialog, since this now runs on every keystroke -- a popup on every
-        character typed would make editing unusable. The one genuinely
+        dialog, since this runs after nearly every keystroke (debounced --
+        see _schedule_autosave -- but still far too often for a popup).
+        The one genuinely
         interactive decision that used to live here (this hotkey is already
         bound elsewhere -- share it?) has moved to
         HotkeysMixin._confirm_hotkey_share_if_needed, resolved once at the
@@ -114,7 +173,21 @@ class AutosaveMixin:
             or old_rotation.enabled != rotation.enabled
             or old_rotation.hotkey != rotation.hotkey)
 
-        self._write_rotation_to_disk(rotation, old_rotation)
+        try:
+            self._write_rotation_to_disk(rotation, old_rotation)
+        except OSError as e:
+            # Disk full, file locked by antivirus/sync, permissions... Escaping
+            # here would surface nowhere under a windowed build -- show it
+            # inline instead, and put back the live trigger binding the rebind
+            # above already changed, so hotkeys match what's still on disk.
+            log.exception(f"saving rotation '{rotation.name}' failed")
+            if hotkeys_should_be_live:
+                if old_rotation is not None and old_rotation.name != rotation.name:
+                    self.hotkey_manager.unbind(rotation.name)
+                if old_rotation is not None:
+                    self.hotkey_manager.rebind(old_rotation.hotkey, old_rotation.name)
+            self._show_rotation_form_error(f"Could not save to disk: {e}")
+            return False
         self._sync_rotation_hotkeys(rotation, hotkeys_should_be_live)
 
         # No _load_rotation_into_form(rotation) here -- rotation was just built FROM
@@ -212,6 +285,15 @@ class AutosaveMixin:
         either way."""
         renamed = old_rotation is not None and old_rotation.name != rotation.name
         moved = old_rotation is not None and (renamed or old_rotation.folder != rotation.folder)
+        # Disk first, bookkeeping after: if the write raises (see the caller),
+        # nothing in memory has been changed to match a save that never happened.
+        if moved:
+            # move_rotation writes the new file before removing the old one, so a
+            # crash in between leaves a recoverable stray duplicate rather than
+            # losing the rotation outright.
+            storage.move_rotation(rotation, old_rotation.name, old_rotation.folder)
+        else:
+            storage.save_rotation(rotation)
         if renamed:
             # Only a genuine rename needs the OLD name's live bindings released -- a
             # folder-only move keeps the same name, and the (possibly skipped) rebind
@@ -220,14 +302,8 @@ class AutosaveMixin:
             # old_rotation.name == rotation.name then.
             self._clear_rotation_hotkeys(old_rotation.name)
         if moved:
-            # move_rotation writes the new file before removing the old one, so a
-            # crash in between leaves a recoverable stray duplicate rather than
-            # losing the rotation outright.
-            storage.move_rotation(rotation, old_rotation.name, old_rotation.folder)
             self.rotation_manager.unload(old_rotation.name)
             del self.rotations[old_rotation.name]
-        else:
-            storage.save_rotation(rotation)
         self.rotation_manager.load(rotation)
         self.rotations[rotation.name] = rotation
 
@@ -243,6 +319,23 @@ class AutosaveMixin:
             self.hotkey_manager.set_pause_key(rotation.name, rotation.pause_key)
         else:
             self._clear_rotation_hotkeys(rotation.name)
+
+    def _confirm_leave_unsaveable_rotation(self) -> bool:
+        """Call before navigating away from the rotation on screen (switching
+        rotations, New Rotation, Copy, closing the app). Flushes any pending
+        edit; if the rotation then still can't be saved -- the inline error is
+        up, so nothing since it appeared has reached disk -- asks whether to
+        discard those edits. Without this, leaving silently threw them away.
+        True = go ahead."""
+        self._flush_pending_autosave()
+        problem = self.rotation_form_error_var.get().strip()
+        if not problem:
+            return True
+        shown_name = self.name_var.get().strip() or "This rotation"
+        return messagebox.askyesno(
+            "Discard unsaved changes?",
+            f"'{shown_name}' has changes that can't be saved yet:\n\n{problem}\n\n"
+            "Discard them and continue?", danger=True)
 
     def _show_rotation_form_error(self, message: str):
         self.rotation_form_error_var.set(message)

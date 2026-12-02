@@ -125,6 +125,7 @@ class GateEditorMixin:
         was previously loaded (see AutosaveMixin, poe2bot/gui/autosave.py)."""
         with self._autosave_suppressed():
             self._gate_editor_kind = kind
+            self._gate_editor_obj = obj
             self._gate_editor_nested = nested_in_skill_group
             self.gate_kind_var.set(_KIND_CAPTIONS[kind])
             labels = _LABELS_BY_KIND.get(kind, STEP_CONDITION_ACTION_LABELS)
@@ -217,16 +218,33 @@ class GateEditorMixin:
         interrupt anyone about; a parse/range failure shows inline via
         gate_form_error_label instead of a popup, since this can now run
         mid-keystroke."""
+        # Each branch first checks that the selected object is the one the
+        # editor is actually SHOWING: <<TreeviewSelect>> is delivered
+        # asynchronously, so right after a programmatic selection_set (Add
+        # Rotation Condition, Add Skill Condition Group, Paste, drag-drop...)
+        # the tree already points at the new row while the editor still holds
+        # the previous object's values -- applying then would copy those onto
+        # the new object. Nothing is pending in that window; the select event
+        # repopulates the editor right after.
         location = self._selected_condition_location()
         if location is not None:
+            if not self._gate_editor_shows(self._condition_at(*location)):
+                return True
             return self._apply_pending_condition_fields(location)
         group_path = self._selected_group_location()
         if group_path is not None:
+            if not self._gate_editor_shows(self._group_at(group_path)):
+                return True
             return self._apply_pending_rotation_group_fields(group_path)
         skill_group_location = self._selected_skill_group_location()
         if skill_group_location is not None:
+            if not self._gate_editor_shows(self._skill_group_at(*skill_group_location)):
+                return True
             return self._apply_pending_skill_group_fields(skill_group_location)
         return True
+
+    def _gate_editor_shows(self, obj) -> bool:
+        return getattr(self, "_gate_editor_obj", None) is obj
 
     def _apply_gate_numeric_fields(self):
         """Parses/validates the shared Wait Timeout / Hold override / Delay

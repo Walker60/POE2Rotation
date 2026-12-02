@@ -45,6 +45,7 @@ import platform
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 from poe2bot import controller_input
@@ -178,7 +179,8 @@ def install_vigembus():
             "https://github.com/ViGEm/ViGEmBus/releases (or reinstalling/redownloading poe2bot) "
             "should fix this.")
     try:
-        result = subprocess.run(["msiexec", "/i", str(installer), "/qn"], capture_output=True, text=True)
+        result = subprocess.run(["msiexec", "/i", str(installer), "/passive", "/norestart"],
+                                capture_output=True, text=True)  # /passive, not /qn: fully silent mode can't show the UAC prompt this per-machine driver needs
     except OSError as e:
         raise RuntimeError(f"Could not launch msiexec: {e}") from e
     if result.returncode not in (0, 3010):
@@ -234,7 +236,17 @@ def _patch_linux_vgamepad_identity():
         get = current.get if isinstance(current, dict) else (lambda k, d=0: getattr(current, k, d))
         if not (get("vendor") or get("product") or get("bustype")):
             self.id = {"bustype": 0x03, "vendor": 0x045E, "product": 0x028E}
-        return original_create_uinput_device(self, *args, **kwargs)
+        uinput = original_create_uinput_device(self, *args, **kwargs)
+        # Since this pad now carries a real Xbox 360's identity, it can only be
+        # told apart from a physical one by its device node -- record it so
+        # ControllerReader never reads it back (see controller_input).
+        devnode = getattr(uinput, "devnode", None)
+        if devnode:
+            controller_input.register_virtual_devnode(devnode)
+        else:
+            log.warning("could not determine the virtual pad's device node; controller passthrough "
+                        "may read the bot's own pad back if it is the only gamepad visible")
+        return uinput
 
     libevdev.Device.create_uinput_device = _create_uinput_device_with_xbox_identity
     _linux_uinput_identity_patched = True
@@ -271,6 +283,7 @@ def _get_pad():
                     f"vgamepad could not be imported -- {fix} Details: {e}") from e
             if sys.platform != "win32":
                 _patch_linux_vgamepad_identity()
+            slots_before = controller_input.connected_xinput_slots() if sys.platform == "win32" else None
             try:
                 pad = vg.VX360Gamepad()
             except Exception as e:
@@ -279,7 +292,29 @@ def _get_pad():
                     "installed or running. Reinstalling the vgamepad pip package re-runs its "
                     f"driver installer. Details: {e}") from e
             _vg, _pad = vg, pad
+            if slots_before is not None:
+                threading.Thread(target=_identify_virtual_xinput_slot, args=(slots_before,),
+                                 name="controller-slot-probe", daemon=True).start()
     return _pad
+
+
+def _identify_virtual_xinput_slot(slots_before: set):
+    """Windows: ViGEm assigns the new pad an XInput slot asynchronously, so
+    watch (up to ~3s) for exactly one slot to appear that wasn't connected
+    before creation, and tell ControllerReader to never read it as the real
+    controller. Ambiguous (a real pad plugged in at the same moment) or
+    nothing new: leave it alone, logged."""
+    deadline = time.perf_counter() + 3.0
+    while time.perf_counter() < deadline:
+        new_slots = controller_input.connected_xinput_slots() - slots_before
+        if len(new_slots) == 1:
+            controller_input.register_virtual_xinput_slot(next(iter(new_slots)))
+            return
+        if len(new_slots) > 1:
+            break
+        time.sleep(0.05)
+    log.warning("could not identify which XInput slot the virtual controller is on; if passthrough "
+                "mirrors the bot's own presses, set POE2BOT_CONTROLLER_INDEX to your real controller's slot")
 
 
 def warm_up():
@@ -430,7 +465,6 @@ def release_all():
     exists on the installed vgamepad version. Also clears _bot_wants (so a
     stale entry can't linger into some future press) and stops passthrough,
     if it was running."""
-    global _pad
     if _pad is None:
         return
     set_passthrough_enabled(False)

@@ -13,7 +13,13 @@ class ControllerDriverMixin:
     dialog" shape as UpdaterMixin (poe2bot/gui/updater_ui.py), deliberately
     modeled after it."""
 
+    _vigembus_busy = False  # see UpdaterMixin._update_busy -- same reopen-Settings problem
+
     def _on_install_vigembus_clicked(self):
+        if self._vigembus_busy:
+            messagebox.showinfo("Install in progress", "The ViGEmBus installer is already running.",
+                                parent=self._vigembus_dialog_parent())
+            return
         if not messagebox.askyesno(
                 "Install ViGEmBus Driver",
                 "This installs ViGEmBus, the virtual-controller driver a controller-encoded "
@@ -21,6 +27,7 @@ class ControllerDriverMixin:
                 "Windows administrator prompt. Continue?",
                 parent=self._vigembus_dialog_parent()):
             return
+        self._vigembus_busy = True
         self._set_vigembus_button_state("disabled", "Installing...")
         threading.Thread(target=self._install_vigembus_worker, daemon=True).start()
 
@@ -33,12 +40,14 @@ class ControllerDriverMixin:
         self.status_queue.put(("__vigembus_install_done__", None))
 
     def _on_vigembus_install_failed(self, message: str):
+        self._vigembus_busy = False
         self._set_vigembus_button_state("normal", "Install ViGEmBus Driver...")
         messagebox.showerror(
             "Install failed", f"Could not install ViGEmBus:\n{message}",
             parent=self._vigembus_dialog_parent())
 
     def _on_vigembus_install_done(self, _payload):
+        self._vigembus_busy = False
         self._set_vigembus_button_state("normal", "Install ViGEmBus Driver...")
         messagebox.showinfo(
             "Installed",

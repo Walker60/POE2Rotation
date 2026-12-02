@@ -164,10 +164,26 @@ def _copy_user_data(old_dir: str, new_dir: str) -> None:
     everything else has already succeeded."""
     for name in _USER_DATA_ENTRIES:
         src = os.path.join(old_dir, name)
+        dst = os.path.join(new_dir, name)
+        # Replace, never merge: this also runs a second time right before the
+        # Windows swap (see _swap_windows), by which point new_dir
+        # holds the earlier copy -- merging would resurrect anything the user
+        # deleted in between.
+        if os.path.isdir(dst):
+            shutil.rmtree(dst)
+        elif os.path.isfile(dst):
+            os.remove(dst)
         if os.path.isdir(src):
-            shutil.copytree(src, os.path.join(new_dir, name), dirs_exist_ok=True)
+            shutil.copytree(src, dst)
         elif os.path.isfile(src):
-            shutil.copy2(src, os.path.join(new_dir, name))
+            shutil.copy2(src, dst)
+
+
+# True once download_and_install() has fully staged poe2bot.new during THIS
+# process's lifetime (Windows only -- Linux swaps immediately). Gates
+# apply_staged_update_on_exit(), so a half-written leftover poe2bot.new from
+# some earlier crashed attempt is never swapped in.
+_staged_this_session = False
 
 
 def download_and_install(update_info: "UpdateInfo", progress_callback=None) -> None:
@@ -210,6 +226,8 @@ def download_and_install(update_info: "UpdateInfo", progress_callback=None) -> N
     install_dir is still the live installation, so that whichever swap
     mechanism runs later never has to touch it -- a freshly extracted build
     never contains any of it on its own."""
+    global _staged_this_session
+    _staged_this_session = False
     install_dir = os.path.dirname(os.path.abspath(sys.executable))  # .../poe2bot/ (the running bundle's own folder)
     parent_dir = os.path.dirname(install_dir)
     new_dir = os.path.join(parent_dir, "poe2bot.new")
@@ -261,7 +279,9 @@ def download_and_install(update_info: "UpdateInfo", progress_callback=None) -> N
         shutil.move(extracted_app_dir, new_dir)
         _copy_user_data(install_dir, new_dir)
 
-    if _PLATFORM != "win32":
+    if _PLATFORM == "win32":
+        _staged_this_session = True
+    else:
         # Linux can swap right now -- see this function's own docstring for
         # why that's safe. Done here (rather than deferred to
         # restart_into_new_version(), like Windows) so the update has
@@ -313,7 +333,14 @@ def _safe_extract_tar(tar: "tarfile.TarFile", dest_dir: str) -> None:
         member_path = os.path.realpath(os.path.join(dest_dir, member.name))
         if member_path != dest_dir and not member_path.startswith(dest_dir + os.sep):
             raise UpdateCheckFailed(f"Refusing to extract a file outside the target directory: {member.name!r}")
-    tar.extractall(dest_dir)
+    # The name check above can't see through links: a symlink member pointing
+    # outside dest_dir, followed by a regular file written "through" it, passes
+    # every name check yet lands outside. The "data" filter rejects links that
+    # escape dest_dir (and absolute paths, device files, setuid bits).
+    try:
+        tar.extractall(dest_dir, filter="data")
+    except tarfile.FilterError as e:
+        raise UpdateCheckFailed(f"Refusing to extract an unsafe archive member: {e}") from e
 
 
 def _safe_extract_zip(zf: "zipfile.ZipFile", dest_dir: str) -> None:
@@ -335,28 +362,61 @@ def restart_into_new_version() -> None:
     far (callers should treat that as "please restart the app yourself,"
     not retry)."""
     if _PLATFORM == "win32":
-        _swap_and_restart_windows()
-        return
+        _swap_windows(relaunch=True)
+        os._exit(0)
     # Linux: download_and_install() already did the actual swap (see its own
     # docstring for why that's safe here) -- sys.executable now names a path
     # whose contents are the NEW build, so this is a genuine in-place restart
     # into it, not a separate subprocess/relaunch. os.execv is implemented on
     # Windows too (via the C runtime's own process-overlay support, not
     # emulated by spawning-and-waiting) but isn't used there -- see
-    # _swap_and_restart_windows() for why Windows needs a different approach.
+    # _swap_windows() for why Windows needs a different approach.
     os.execv(sys.executable, [sys.executable] + sys.argv[1:])
 
 
-def _swap_and_restart_windows() -> None:
-    """Windows counterpart to the Linux branch above. The swap
+def apply_staged_update_on_exit() -> None:
+    """Windows only: if an update was downloaded this session but the user
+    declined "Restart now?", hand the swap to the same detached helper
+    restart_into_new_version() uses -- minus the relaunch -- so it takes
+    effect once this process exits normally. Without this, declining left
+    poe2bot.new sitting unused forever while the dialog had already said
+    "Updated". Call only after pending saves are flushed (user data is
+    re-copied here). Best-effort: any failure just leaves the old build in
+    place, logged."""
+    if _PLATFORM != "win32" or not _staged_this_session:
+        return
+    try:
+        _swap_windows(relaunch=False)
+    except OSError as e:
+        log.warning(f"Could not schedule the downloaded update to apply on exit: {e}")
+
+
+def _swap_windows(relaunch: bool) -> None:
+    """Windows counterpart to the Linux branch above. Re-copies the user's
+    data into poe2bot.new first -- the copy download_and_install() made is
+    from when the download finished, and anything saved since (autosaves,
+    settings) would otherwise stay behind in the old install, which the
+    helper deletes. Then writes and launches the helper; the CALLER exits
+    (restart_into_new_version() via os._exit, apply_staged_update_on_exit()'s
+    caller by closing normally)."""
+    install_dir = os.path.dirname(os.path.abspath(sys.executable))
+    new_dir = os.path.join(os.path.dirname(install_dir), "poe2bot.new")
+    _copy_user_data(install_dir, new_dir)
+    _launch_windows_swap_helper(relaunch)
+
+
+def _launch_windows_swap_helper(relaunch: bool) -> None:
+    """Writes and launches the detached swap helper; returns immediately,
+    and the caller is responsible for exiting. With relaunch=False the
+    helper swaps and cleans up but doesn't start the app again (see
+    apply_staged_update_on_exit). The swap
     download_and_install() already performed in-process on Linux can't
     happen here while this process is still running out of install_dir --
     see download_and_install()'s docstring -- so instead this hands the
-    swap off to a small, detached helper .bat script and then exits
-    immediately, via os._exit() (skips atexit/cleanup the same way
-    os.execv() does on Linux -- UpdaterMixin's caller has already done its
-    own graceful shutdown, stopping rotations/hotkeys/the controller, before
-    ever calling restart_into_new_version() at all). The script:
+    swap off to a small, detached helper .bat script; the caller then exits
+    (restart_into_new_version() via os._exit(), which skips atexit/cleanup
+    the same way os.execv() does on Linux -- UpdaterMixin has already done
+    its own graceful shutdown first). The script:
 
     1. Retries renaming install_dir to old_dir in a loop until it succeeds
        -- which only becomes possible once every DLL this process has
@@ -418,7 +478,7 @@ def _swap_and_restart_windows() -> None:
         f'ren "{new_dir}" "{install_name}"',
         f'rmdir /s /q "{old_dir}" 2>nul',
         ":relaunch",
-        f'start "" "{exe_path}" {extra_args}',
+        *([f'start "" "{exe_path}" {extra_args}'] if relaunch else []),
         f'del "{script_path}"',
     ]
     with open(script_path, "w", newline="\r\n") as f:
@@ -426,8 +486,11 @@ def _swap_and_restart_windows() -> None:
 
     subprocess.Popen(
         ["cmd", "/c", script_path],
+        # NOT the inherited working directory: launched from Explorer or a
+        # shortcut that is install_dir itself, and Windows refuses to rename a
+        # folder any process is using as its cwd -- every `ren` retry would fail.
+        cwd=tempfile.gettempdir(),
         creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         close_fds=True,
     )
-    os._exit(0)

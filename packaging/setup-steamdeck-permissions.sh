@@ -47,6 +47,17 @@ echo "$USER to the 'input' group. After this, poe2bot never needs sudo again."
 echo
 
 HAS_READONLY_TOGGLE=0
+# Under `set -e`, any failure below (udevadm, usermod) would exit the script
+# with the root filesystem still writable -- so re-enabling read-only is done
+# from an EXIT trap, which runs however the script ends.
+restore_readonly() {
+    if [ "$HAS_READONLY_TOGGLE" = "1" ]; then
+        HAS_READONLY_TOGGLE=0
+        echo "Re-enabling the read-only root filesystem..."
+        sudo steamos-readonly enable
+    fi
+}
+trap restore_readonly EXIT
 if command -v steamos-readonly > /dev/null 2>&1; then
     HAS_READONLY_TOGGLE=1
     echo "SteamOS detected -- temporarily disabling the read-only root filesystem..."
@@ -59,10 +70,7 @@ sudo udevadm control --reload-rules
 sudo udevadm trigger
 sudo usermod -aG input "$USER"
 
-if [ "$HAS_READONLY_TOGGLE" = "1" ]; then
-    echo "Re-enabling the read-only root filesystem..."
-    sudo steamos-readonly enable
-fi
+restore_readonly
 
 if [ "$write_ok" != "1" ]; then
     echo
@@ -90,7 +98,9 @@ fi
 if [ -n "$1" ]; then
     echo
     echo "Reclaiming ownership of $1 for $USER (undoing any earlier sudo runs)..."
-    sudo chown -R "$USER:$USER" "$1"
+    # Primary group by id, not by assuming it's named after the user (it
+    # isn't on every distro -- e.g. 'users').
+    sudo chown -R "$(id -u):$(id -g)" "$1"
 fi
 
 echo
@@ -103,4 +113,4 @@ echo "Still get a permission error accessing logs/rotations/app_state.json"
 echo "specifically (not a sudo prompt)? Those are probably still root-owned"
 echo "from an earlier sudo launch -- re-run this script with your poe2bot"
 echo "folder's path as an argument (see this script's own header comment),"
-echo "or just run: sudo chown -R \"\$USER:\$USER\" /path/to/poe2bot"
+echo "or just run: sudo chown -R \"\$(id -u):\$(id -g)\" /path/to/poe2bot"

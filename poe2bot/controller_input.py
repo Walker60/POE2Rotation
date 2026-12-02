@@ -33,6 +33,7 @@ on_button_down/up's discrete press/release transitions, which were only
 ever designed for hotkey triggering, not for continuously mirroring a
 real controller's full state onto a virtual one.
 """
+import os
 import select
 import sys
 import threading
@@ -47,6 +48,32 @@ log = get_logger()
 _IS_WINDOWS = sys.platform == "win32"
 
 TRIGGER_THRESHOLD = 30  # of 0-255 -- matches the output side's binary (full-on/full-off) treatment
+
+# The virtual pad poe2bot itself creates for output (poe2bot/controller.py) must
+# never be read back as the "real" controller: passthrough would mirror the bot's
+# own presses straight back into itself (latching them on), and those presses
+# would also fire any controller-bound hotkey. On a Steam Deck where Steam Input
+# hides the built-in controls, or once a real pad is unplugged, the virtual pad
+# can otherwise be the only -- or the Nth -- gamepad the reader sees.
+_virtual_devnodes = set()      # Linux: realpath'd /dev/input/eventN of our own uinput pad(s)
+_virtual_xinput_slot = None    # Windows: the XInput user index ViGEm assigned our pad
+
+
+def register_virtual_devnode(path: str):
+    """Called by controller.py right after creating its uinput pad (Linux)."""
+    _virtual_devnodes.add(os.path.realpath(path))
+    reader = _singleton
+    if reader is not None and not _IS_WINDOWS:
+        with reader._lock:
+            reader._device_generation += 1  # force a rescan in case it had just opened that node
+
+
+def register_virtual_xinput_slot(slot: int):
+    """Called by controller.py once it has identified which XInput slot its
+    ViGEm pad landed on (Windows)."""
+    global _virtual_xinput_slot
+    _virtual_xinput_slot = slot
+    log.info(f"virtual controller is on XInput slot {slot}; it will not be read as an input device")
 POLL_INTERVAL_S = 0.015  # ~66Hz -- a cheap syscall, negligible CPU; plenty responsive for a hotkey trigger
 
 if _IS_WINDOWS:
@@ -79,6 +106,11 @@ if _IS_WINDOWS:
     _xinput_get_state.argtypes = [wintypes.DWORD, ctypes.POINTER(_XINPUT_STATE)]
 
     _ERROR_SUCCESS = 0
+
+    def connected_xinput_slots() -> set:
+        """Every XInput user index (0-3) that currently has a controller."""
+        state = _XINPUT_STATE()
+        return {slot for slot in range(4) if _xinput_get_state(slot, ctypes.byref(state)) == _ERROR_SUCCESS}
 
     _BUTTON_BITS = {
         "dpad_up": 0x0001, "dpad_down": 0x0002, "dpad_left": 0x0004, "dpad_right": 0x0008,
@@ -284,11 +316,33 @@ class ControllerReader:
 
     # ---- Windows/XInput backend ---------------------------------------------
 
+    def _effective_xinput_index(self):
+        """self._index, unless that slot is our own virtual pad -- then the
+        first other connected slot (rechecked at most once a second, since
+        querying empty XInput slots is slow), or None if there isn't one."""
+        if _virtual_xinput_slot is None or self._index != _virtual_xinput_slot:
+            return self._index
+        now = time.perf_counter()
+        if now - self._fallback_checked_at >= 1.0:
+            self._fallback_checked_at = now
+            others = sorted(connected_xinput_slots() - {_virtual_xinput_slot})
+            self._fallback_slot = others[0] if others else None
+        return self._fallback_slot
+
     def _poll_loop_xinput(self):
         state = _XINPUT_STATE()
+        self._fallback_checked_at = 0.0
+        self._fallback_slot = None
+        last_slot = self._index
         while True:
             time.sleep(POLL_INTERVAL_S)
-            if _xinput_get_state(self._index, ctypes.byref(state)) != _ERROR_SUCCESS:
+            slot = self._effective_xinput_index()
+            if slot != last_slot:
+                # Switched devices -- release anything held on the old one rather
+                # than letting the new one's first read look like fresh edges.
+                self._release_all_held()
+                last_slot = slot
+            if slot is None or _xinput_get_state(slot, ctypes.byref(state)) != _ERROR_SUCCESS:
                 self._handle_disconnected()
                 continue
             self._warned_disconnected.clear()
@@ -346,6 +400,9 @@ class ControllerReader:
         paths = []
         seen = []
         for path in sorted(evdev.list_devices()):
+            if os.path.realpath(path) in _virtual_devnodes:
+                seen.append((path, "<poe2bot's own virtual pad -- skipped>", False))
+                continue
             try:
                 dev = evdev.InputDevice(path)
             except (OSError, PermissionError):
@@ -538,6 +595,23 @@ class ControllerReader:
         -- otherwise a rotation held-triggered by one of its buttons would
         have no way to ever learn it was "released" and would loop forever
         with no physical button left to lift."""
+        self._release_all_held()
+
+        def warn():
+            if _IS_WINDOWS:
+                log.warning(f"controller index {self._index} not connected -- set "
+                            f"POE2BOT_CONTROLLER_INDEX if your real controller is on a different slot")
+            else:
+                log.warning(
+                    f"no gamepad found at index {self._index} -- set POE2BOT_CONTROLLER_INDEX if "
+                    f"yours enumerates at a different index, or check `ls /dev/input/event*` and "
+                    f"that your user can read it (see the 'input' group note above)")
+        self._warned_disconnected.warn_once(warn)
+
+    def _release_all_held(self):
+        """Dispatches an "up" for everything currently held and resets all
+        tracked state to neutral -- shared by _handle_disconnected and the
+        XInput loop's switch away from the virtual pad's slot."""
         if _IS_WINDOWS:
             if self._prev_mask or any(self._prev_trigger.values()):
                 for name, bit in _BUTTON_BITS.items():
@@ -557,17 +631,6 @@ class ControllerReader:
         with self._lock:
             self._trigger_raw = {"lt": 0, "rt": 0}
             self._stick_raw = {"left": (0.0, 0.0), "right": (0.0, 0.0)}
-
-        def warn():
-            if _IS_WINDOWS:
-                log.warning(f"controller index {self._index} not connected -- set "
-                            f"POE2BOT_CONTROLLER_INDEX if your real controller is on a different slot")
-            else:
-                log.warning(
-                    f"no gamepad found at index {self._index} -- set POE2BOT_CONTROLLER_INDEX if "
-                    f"yours enumerates at a different index, or check `ls /dev/input/event*` and "
-                    f"that your user can read it (see the 'input' group note above)")
-        self._warned_disconnected.warn_once(warn)
 
     def _dispatch(self, button_name: str):
         with self._lock:

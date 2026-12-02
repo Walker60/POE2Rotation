@@ -354,6 +354,11 @@ class StepEditorMixin:
         parsed = self._parse_tree_iid(selection[0])
         if parsed is None or parsed[1] is None:
             return None
+        try:
+            if not 0 <= parsed[1] < len(self._steps_list_for(parsed[0])):
+                return None
+        except (IndexError, AttributeError):
+            return None  # a stale row from a tree that hasn't been rebuilt yet
         return parsed[0], parsed[1]
 
     def _update_toggle_step_enabled_button(self):
@@ -597,8 +602,7 @@ class StepEditorMixin:
         return f"Skill Group: {name}{action_label} ({logic_label}, {count} condition{'' if count == 1 else 's'}){extra}"
 
     def _on_select_step(self, _event):
-        if not self._suppress_commit_on_select:
-            self._commit_previous_step_edits_if_changed()
+        self._commit_previous_step_edits_if_changed()
         # Everything below is the code populating the form from whatever's
         # newly selected, not the user typing/clicking -- suppressed so it
         # can never misfire an autosave onto the PREVIOUSLY selected step/
@@ -823,12 +827,16 @@ class StepEditorMixin:
         # onto the step being navigated away from -- exactly what this method's own
         # docstring says must NOT happen (values the user touched are meant to carry
         # forward into a new step, not get written back onto the old one).
-        self._suppress_commit_on_select = True
-        try:
-            self.tree.selection_remove(*self.tree.selection())
-        finally:
-            self._suppress_commit_on_select = False
-        if self._core_step_form_snapshot() == self._selected_step_core_snapshot:
+        #
+        # The event is delivered asynchronously (after this method returns), so a
+        # flag set and cleared around selection_remove() can't suppress it.
+        # Instead, forget which step the form was loaded from: the deferred
+        # _on_select_step's auto-commit resolves its target through
+        # _selected_step_ref, and with that None there's nothing to commit onto.
+        self.tree.selection_remove(*self.tree.selection())
+        form_untouched = self._core_step_form_snapshot() == self._selected_step_core_snapshot
+        self._selected_step_ref = None
+        if form_untouched:
             self._reset_step_core_fields()
 
     def _add_step(self):
@@ -978,17 +986,19 @@ class StepEditorMixin:
 
         # Every surviving group/step removal is bucketed by its containing
         # list's own path, then each bucket's indices are deleted in
-        # descending order -- different buckets are always distinct Python
-        # list objects (self.editing_steps, or some surviving group's own
-        # .entries), so the order buckets are processed in relative to each
-        # other never matters, only the descending order WITHIN each one.
+        # descending order. Every bucket's path is resolved to its actual list
+        # object BEFORE any deletion: paths are index-based, so deleting from
+        # an outer list first (say editing_steps[0]) would shift what an inner
+        # bucket's path like (2,) points at -- deleting from the wrong group,
+        # or raising IndexError halfway through with the model half-mutated.
         removals_by_list = {}
         for gp in group_removals:
             removals_by_list.setdefault(gp[:-1], set()).add(gp[-1])
         for gp, s in step_removals:
             removals_by_list.setdefault(gp, set()).add(s)
-        for list_path, indices in removals_by_list.items():
-            items = self._steps_list_for(list_path)
+        resolved = [(self._steps_list_for(list_path), indices)
+                    for list_path, indices in removals_by_list.items()]
+        for items, indices in resolved:
             for idx in sorted(indices, reverse=True):
                 del items[idx]
 

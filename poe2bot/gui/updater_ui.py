@@ -17,7 +17,19 @@ class UpdaterMixin:
     self.status_queue exactly the way HotkeysMixin's/StepEditorMixin's own
     capture flows already do (see app.py's _CAPTURE_SENTINEL_HANDLERS)."""
 
+    # True from "Check for Updates" until that check (and any download it
+    # leads to) has finished. Kept here rather than only as the Settings
+    # button's disabled state, because closing and reopening Settings rebuilds
+    # that button enabled -- which let a second download run concurrently with
+    # the first, both renaming the live install directory.
+    _update_busy = False
+
     def _on_check_for_updates_clicked(self):
+        if self._update_busy:
+            messagebox.showinfo("Update in progress", "An update check or download is already running.",
+                                parent=self._update_dialog_parent())
+            return
+        self._update_busy = True
         self._set_update_button_state("disabled", "Checking...")
         threading.Thread(target=self._check_for_updates_worker, daemon=True).start()
 
@@ -27,15 +39,20 @@ class UpdaterMixin:
         except updater.UpdateCheckFailed as e:
             self.status_queue.put(("__update_check_failed__", str(e)))
             return
+        except Exception as e:  # anything unexpected must still re-enable the button
+            self.status_queue.put(("__update_check_failed__", f"{type(e).__name__}: {e}"))
+            return
         self.status_queue.put(("__update_check_done__", info))
 
     def _on_update_check_failed(self, message: str):
+        self._update_busy = False
         self._set_update_button_state("normal", "Check for Updates...")
         messagebox.showerror("Update check failed", message, parent=self._update_dialog_parent())
 
     def _on_update_check_done(self, info):
         self._set_update_button_state("normal", "Check for Updates...")
         if info is None:
+            self._update_busy = False
             messagebox.showinfo(
                 "Up to date", f"You're running the latest version ({updater.current_version()}).",
                 parent=self._update_dialog_parent())
@@ -45,6 +62,7 @@ class UpdaterMixin:
                 f"Version {info.version} is available (you have {updater.current_version()}).\n\n"
                 f"Download and install it now? The app will need to restart afterward.",
                 parent=self._update_dialog_parent()):
+            self._update_busy = False
             return
         self._set_update_button_state("disabled", "Downloading...")
         threading.Thread(target=self._install_update_worker, args=(info,), daemon=True).start()
@@ -65,16 +83,20 @@ class UpdaterMixin:
         self._set_update_progress(fraction)
 
     def _on_update_install_failed(self, message: str):
+        self._update_busy = False
         self._set_update_button_state("normal", "Check for Updates...")
         self._set_update_progress(None)
         messagebox.showerror("Update failed", f"Could not install the update:\n{message}",
                               parent=self._update_dialog_parent())
 
     def _on_update_install_done(self, version: str):
+        self._update_busy = False
         self._set_update_button_state("normal", "Check for Updates...")
         self._set_update_progress(None)
         if not messagebox.askyesno(
-                "Update installed", f"Updated to {version}. Restart now to use the new version?",
+                "Update installed",
+                f"Version {version} has been downloaded. Restart now to use it?\n\n"
+                f"(If you restart later instead, it's applied the next time you close the app.)",
                 parent=self._update_dialog_parent()):
             return
         # The same cleanup _on_close() does, minus destroying the Tk root --
@@ -82,7 +104,13 @@ class UpdaterMixin:
         # be nothing left to have destroyed anyway; left undestroyed
         # specifically so a (very unlikely) exec failure still has a live
         # window to report the error in, rather than the app just vanishing.
+        # Flushing first matters: on Linux the install dir already IS the new
+        # build, so a pending autosave would otherwise just be lost; on Windows
+        # restart_into_new_version() re-copies user data from the old install,
+        # so it has to be on disk before that happens.
+        self._flush_pending_autosave()
         self.rotation_manager.stop_all()
+        self.rotation_manager.join_all()
         keyboard.unhook_all()
         controller.release_all()
         try:

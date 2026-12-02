@@ -328,6 +328,7 @@ class DragDropMixin:
             dest_list = self._steps_list_for(dest_container_path)
             dragged_indices = sorted(gp[-1] for gp, _s, _c, _sc in candidate)
             start = self._move_items(source_list, dragged_indices, dest_list, target_index, after)
+            dest_container_path = _path_after_removal(dest_container_path, parent_path, dragged_indices)
             self._refresh_steps_tree()
             self.tree.selection_set(*(self._location_iid(dest_container_path + (start + k,), None)
                                        for k in range(len(dragged_indices))))
@@ -338,6 +339,7 @@ class DragDropMixin:
             dest_list = self._steps_list_for(dest_container_path)
             dragged_indices = sorted(s for _g, s, _c, _sc in candidate)
             start = self._move_items(source_list, dragged_indices, dest_list, target_index, after)
+            dest_container_path = _path_after_removal(dest_container_path, source_group, dragged_indices)
             self._refresh_steps_tree()
             self.tree.selection_set(*(self._location_iid(dest_container_path, start + k)
                                        for k in range(len(dragged_indices))))
@@ -375,6 +377,10 @@ class DragDropMixin:
                      else self._steps_list_for(group_path)[step_idx].conditions)
         dragged_indices = sorted((sc if src_subcond_idx is not None else c) for _g, _s, c, sc in candidate)
         start = self._move_items(source_list, dragged_indices, dest_list, target_index, after)
+        if dest_cond_idx is not None and src_subcond_idx is None:
+            # Top-level conditions were removed from the same .conditions list
+            # dest_cond_idx indexes into -- see _path_after_removal.
+            dest_cond_idx -= sum(1 for i in dragged_indices if i < dest_cond_idx)
         self._refresh_steps_tree()
         if dest_cond_idx is not None:
             locs = [self._location_iid(group_path, step_idx, dest_cond_idx, start + k)
@@ -685,3 +691,20 @@ class DragDropMixin:
         for offset, item in enumerate(moved):
             dest_list.insert(drop_pos + offset, item)
         return drop_pos
+
+
+def _path_after_removal(path, removed_from_path, removed_indices):
+    """`path` (an index path into the step tree, computed BEFORE a move)
+    corrected for the dragged items having since been removed from the list
+    at `removed_from_path`: if `path` runs through that list at an index
+    past some removed items, that index shifts down by how many were before
+    it. Without this, dropping into a group/Skill Condition Group BELOW the
+    dragged rows reselected a stale row -- a TclError (nonexistent row,
+    skipping the autosave) or, worse, a different object, which the
+    following autosave then overwrote with the dragged item's form values."""
+    n = len(removed_from_path)
+    if len(path) <= n or tuple(path[:n]) != tuple(removed_from_path):
+        return path
+    k = path[n]
+    shift = sum(1 for i in removed_indices if i < k)
+    return tuple(path[:n]) + (k - shift,) + tuple(path[n + 1:])

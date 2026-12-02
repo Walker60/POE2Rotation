@@ -1,4 +1,6 @@
 import sys
+
+import keyboard
 import tkinter as tk
 from tkinter import ttk
 
@@ -296,6 +298,11 @@ class SettingsWindow(tk.Toplevel):
             problems.append("Target process cannot be blank.")
         if not panic_key:
             problems.append("Panic key cannot be blank.")
+        else:
+            try:
+                keyboard.parse_hotkey(panic_key)
+            except ValueError:
+                problems.append(f"'{panic_key}' is not a recognized key name.")
         try:
             min_tap_ms = int(self._min_tap_var.get())
             if min_tap_ms < 0:

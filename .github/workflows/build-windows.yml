@@ -27,6 +27,15 @@ permissions:
   contents: write
   actions: write
 
+# One build at a time across both branches: they publish to the same rolling
+# release, so two runs racing could let an OLDER commit finish last and
+# overwrite the release body/asset -- and the in-app updater would then offer
+# clients on the newer build a "new" version that is really a downgrade.
+# A newer push cancels the in-flight older run.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
 jobs:
   build-windows:
     runs-on: windows-latest
