@@ -242,21 +242,13 @@ class ControllerReader:
 
     def set_index(self, new_index: int):
         """Switches which controller this reader watches, live -- e.g. from
-        Settings. Resets whatever "currently held" state is tracked so the
-        first read against the new target doesn't misread its actual
-        current state as a fresh "just pressed" edge (or silently inherit a
-        stale "held" state left over from the old one)."""
+        Settings. Only records the new target: the poll thread notices the
+        change itself and calls _release_all_held() (firing "up" for anything
+        held on the old device) -- held state is poll-thread-only, so
+        resetting it here would race that thread and skip the releases."""
         with self._lock:
             self._index = new_index
-            self._trigger_raw = {"lt": 0, "rt": 0}
-            self._stick_raw = {"left": (0.0, 0.0), "right": (0.0, 0.0)}
-            if _IS_WINDOWS:
-                self._prev_mask = 0
-                self._prev_trigger = {"lt": False, "rt": False}
-            else:
-                self._held = set()
-                self._hat_state = {}
-                self._stick_range = {}
+            if not _IS_WINDOWS:
                 self._device_generation += 1
 
     def on_button_down(self, button_name: str, callback):
@@ -478,6 +470,8 @@ class ControllerReader:
                     except OSError:
                         pass
                     device = None
+                    # set_index() switched devices: release the old one's held buttons.
+                    self._release_all_held()
                 my_generation = self._device_generation
                 device = self._open_evdev_device()
                 if device is None:
@@ -499,13 +493,14 @@ class ControllerReader:
                         self._handle_evdev_event(event)
             except (OSError, BlockingIOError):
                 # The device disappeared (unplugged, or the kernel dropped it) --
-                # drop it and fall back to rescanning on the next iteration.
+                # drop it and fall back to rescanning on the next iteration,
+                # firing "up" for anything held so held-trigger rotations stop.
+                try:
+                    device.close()
+                except OSError:
+                    pass
                 device = None
-                with self._lock:
-                    self._held = set()
-                    self._trigger_raw = {"lt": 0, "rt": 0}
-                    self._stick_raw = {"left": (0.0, 0.0), "right": (0.0, 0.0)}
-                self._hat_state = {}
+                self._release_all_held()
 
     def _handle_evdev_event(self, event):
         if event.type == ecodes.EV_KEY:

@@ -17,8 +17,10 @@ regardless of platform:
   is UNVERIFIED against a real Proton-hosted game window -- see the Steam
   Deck section of README.md for what to check first.
 """
+import re
 import sys
 import threading
+import time
 
 import psutil
 
@@ -99,6 +101,10 @@ else:
     _thread_local = threading.local()
 
 _cached_pid = None
+# When the game isn't running, a full process scan (with cmdline reads on
+# Linux) would repeat on every focus check; rescan at most this often.
+_RESCAN_INTERVAL_S = 1.0
+_last_failed_scan = None  # time.monotonic() of the last scan that found nothing
 _no_process_warning = WarnOnce()
 _no_window_warning = WarnOnce()
 _no_xlib_warning = WarnOnce()
@@ -110,19 +116,44 @@ def reset_process_cache():
     call this after changing config.GAME_PROCESS_NAME at runtime (e.g. from
     Settings), since the cache otherwise only invalidates once the
     previously-found pid stops existing."""
-    global _cached_pid
+    global _cached_pid, _last_failed_scan
     _cached_pid = None
+    _last_failed_scan = None
+
+
+def _matches_game_process(info) -> bool:
+    """Also matches Linux's 15-char-truncated process names, and (for
+    Proton, whose name is often a wrapper) cmdline[0]'s basename, which may
+    be a Windows-style backslash path."""
+    target = config.GAME_PROCESS_NAME.lower()
+    name = (info.get("name") or "").lower()
+    if name and (name == target or (len(name) == 15 and name == target[:15])):
+        return True
+    cmdline = info.get("cmdline") or []
+    if cmdline:
+        base = re.split(r"[\\/]", cmdline[0])[-1].lower()
+        return base == target
+    return False
 
 
 def _game_pid():
-    global _cached_pid
+    global _cached_pid, _last_failed_scan
     if _cached_pid is None or not psutil.pid_exists(_cached_pid):
         _cached_pid = None
-        for proc in psutil.process_iter(["pid", "name"]):
-            if (proc.info["name"] or "").lower() == config.GAME_PROCESS_NAME.lower():
-                _cached_pid = proc.info["pid"]
-                log.debug(f"found game process '{config.GAME_PROCESS_NAME}' at pid={_cached_pid}")
-                break
+        now = time.monotonic()
+        if _last_failed_scan is not None and now - _last_failed_scan < _RESCAN_INTERVAL_S:
+            return None
+        try:
+            # cmdline only off Windows: reading it there is slow and only Proton needs it.
+            attrs = ["pid", "name"] if _IS_WINDOWS else ["pid", "name", "cmdline"]
+            for proc in psutil.process_iter(attrs):
+                if _matches_game_process(proc.info):
+                    _cached_pid = proc.info["pid"]
+                    log.debug(f"found game process '{config.GAME_PROCESS_NAME}' at pid={_cached_pid}")
+                    break
+        except psutil.Error as e:
+            log.debug(f"process scan failed, will retry: {e}")
+        _last_failed_scan = None if _cached_pid is not None else now
     return _cached_pid
 
 
@@ -361,10 +392,10 @@ def _client_rect_if_valid_x11(d, window, pid):
     if width <= 0 or height <= 0:
         return None
     try:
-        # translate_coords maps a point in THIS window's own coordinate
-        # space into the root window's space -- i.e. exactly this window's
-        # absolute on-screen origin, the X11 analogue of ClientToScreen.
-        coords = window.translate_coords(d.screen().root, 0, 0)
+        # python-xlib's dst.translate_coords(src, x, y) maps (x, y) in src's
+        # space into dst's -- so root.translate_coords(window, 0, 0) is this
+        # window's absolute on-screen origin, the X11 analogue of ClientToScreen.
+        coords = d.screen().root.translate_coords(window, 0, 0)
     except XError:
         return None
     return coords.x, coords.y, width, height

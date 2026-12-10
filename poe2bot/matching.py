@@ -119,6 +119,13 @@ def _invalidate_game_window_size_cache():
     _cached_game_window_rect_at = 0.0
 
 
+def _calib_origin(calib_left: Optional[int], calib_top: Optional[int], current_left: int, current_top: int):
+    """The calibration-time client origin, falling back to the current one
+    for a coordinate that was never recorded (no translation)."""
+    return (current_left if calib_left is None else calib_left,
+            current_top if calib_top is None else calib_top)
+
+
 def _rescaled_point(pixel_pos, calib_width: Optional[int], calib_height: Optional[int],
                      calib_left: Optional[int] = None, calib_top: Optional[int] = None):
     """pixel_pos rescaled from a (calib_width, calib_height) reference
@@ -132,18 +139,18 @@ def _rescaled_point(pixel_pos, calib_width: Optional[int], calib_height: Optiona
     relative to the client area it was calibrated against -- so this
     subtracts off the calibration-time client origin (calib_left/
     calib_top) before rescaling, then adds back the CURRENT client
-    origin afterward. calib_left/calib_top default to 0 for a condition
-    calibrated before these were recorded, matching that condition's
-    pre-existing behavior of implicitly assuming the client area started
-    at the desktop's own (0, 0)."""
+    origin afterward. For a condition calibrated before calib_left/
+    calib_top were recorded (None), the current origin stands in for the
+    old one, so the point is rescaled but never translated."""
     if pixel_pos is None or calib_width is None or calib_height is None:
         return pixel_pos
     current = _current_game_window_rect()
     if current is None:
         return pixel_pos
     current_left, current_top, current_width, current_height = current
-    rel_x = pixel_pos[0] - (calib_left or 0)
-    rel_y = pixel_pos[1] - (calib_top or 0)
+    old_left, old_top = _calib_origin(calib_left, calib_top, current_left, current_top)
+    rel_x = pixel_pos[0] - old_left
+    rel_y = pixel_pos[1] - old_top
     new_x, new_y = scale_point(rel_x, rel_y, calib_width, calib_height, current_width, current_height)
     return new_x + current_left, new_y + current_top
 
@@ -159,7 +166,8 @@ def _rescaled_region(region, calib_width: Optional[int], calib_height: Optional[
         return region
     current_left, current_top, current_width, current_height = current
     left, top, width, height = region
-    rel_region = (left - (calib_left or 0), top - (calib_top or 0), width, height)
+    old_left, old_top = _calib_origin(calib_left, calib_top, current_left, current_top)
+    rel_region = (left - old_left, top - old_top, width, height)
     new_left, new_top, new_width, new_height = scale_region(
         rel_region, calib_width, calib_height, current_width, current_height)
     return new_left + current_left, new_top + current_top, new_width, new_height
@@ -299,7 +307,7 @@ def calibration_scale_note(condition: Condition) -> Optional[str]:
     if current is None:
         return None
     current_left, current_top, current_width, current_height = current
-    calib_left, calib_top = condition.calib_left or 0, condition.calib_top or 0
+    calib_left, calib_top = _calib_origin(condition.calib_left, condition.calib_top, current_left, current_top)
     size_changed = (current_width, current_height) != (condition.calib_width, condition.calib_height)
     moved = (current_left, current_top) != (calib_left, calib_top)
     if not size_changed and not moved:
@@ -434,6 +442,9 @@ def _image_matches(template_filename, region, confidence: float, label: str,
     in the ordinary case where the screen hasn't changed since
     calibration."""
     if not template_filename:
+        return False
+    if not (isinstance(region, (tuple, list)) and len(region) == 4):
+        log.error(f"match check for '{label}': no valid region is calibrated -- recalibrate this step")
         return False
     region = _rescaled_region(region, calib_width, calib_height, calib_left, calib_top)
     if search_mode == "area":

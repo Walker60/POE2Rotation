@@ -6,6 +6,7 @@ import keyboard
 import mouse
 from PIL import Image, ImageTk
 
+from poe2bot.gui import theme
 from poe2bot.log_setup import get_logger
 
 log = get_logger()
@@ -58,6 +59,19 @@ class _FullscreenPickerOverlay(tk.Toplevel):
         super().__init__(master)
         self.on_done = on_done
         self._finished = False
+        self._escape_requested = threading.Event()
+        self._input_poll_id = None
+        self._global_escape_hook = None
+        self._raw_mouse_was_pressed = False
+        self.bind("<Escape>", self._on_cancel)
+        try:
+            self._build(bounds, captured_image, hint_text)
+        except BaseException:
+            # Never leave a half-built fullscreen topmost window (or its hook) behind.
+            self._teardown()
+            raise
+
+    def _build(self, bounds, captured_image, hint_text):
         left, top, width, height = bounds
         self._overlay_width = width
 
@@ -74,8 +88,6 @@ class _FullscreenPickerOverlay(tk.Toplevel):
         self.canvas.create_image(0, 0, anchor="nw", image=self._tk_image)
         if hint_text:
             self._draw_hint(hint_text)
-
-        self.bind("<Escape>", self._on_cancel)
 
         # Belt-and-suspenders escape hatch, Linux only -- installed BEFORE
         # any grab attempt below, deliberately: if grab_set_global() (or
@@ -110,10 +122,6 @@ class _FullscreenPickerOverlay(tk.Toplevel):
         # raw evdev state directly, the same way this app's own mouse-
         # button rotation triggers already work while the game has focus
         # (see hotkeys.py) -- entirely independent of X11 focus/grabs.
-        self._escape_requested = threading.Event()
-        self._input_poll_id = None
-        self._global_escape_hook = None
-        self._raw_mouse_was_pressed = False
         if not _IS_WINDOWS:
             def on_key_event(event):
                 if event.event_type == keyboard.KEY_DOWN and event.name == "esc":
@@ -260,14 +268,27 @@ class _FullscreenPickerOverlay(tk.Toplevel):
         # twice.
         if self._finished:
             return
-        self._finished = True
-        if self._global_escape_hook is not None:
-            keyboard.unhook(self._global_escape_hook)
-        if self._input_poll_id is not None:
-            self.after_cancel(self._input_poll_id)
         callback = self.on_done
-        self.destroy()
+        self._teardown()
         callback(value)
+
+    def _teardown(self):
+        """Unhook, stop polling and destroy -- idempotent, and safe on a
+        partially-constructed overlay (see __init__)."""
+        self._finished = True
+        hook, self._global_escape_hook = self._global_escape_hook, None
+        if hook is not None:
+            try:
+                keyboard.unhook(hook)
+            except (KeyError, ValueError) as e:
+                log.warning(f"calibration overlay: keyboard.unhook() failed: {e}")
+        poll_id, self._input_poll_id = self._input_poll_id, None
+        try:
+            if poll_id is not None:
+                self.after_cancel(poll_id)
+            self.destroy()
+        except tk.TclError:
+            pass
 
 
 class RegionCaptureOverlay(_FullscreenPickerOverlay):

@@ -396,40 +396,21 @@ class StepEditorMixin:
         # just relocate the same objects) rather than by index, otherwise a
         # manual collapse/expand would silently jump to whatever step/group
         # next lands at that same row number instead of following the one the
-        # user actually toggled. The tree's current rows still reflect whatever
-        # order self.editing_steps was in on the *previous* call (cached
-        # below), not its current order -- e.g. right after a reorder, "step-0"
-        # on screen right now is still the entry that used to be first, so
-        # that previous order (not today's) is what must be used to look up
-        # each row's current open/closed state.
+        # user actually toggled. The tree's current rows still reflect the
+        # PREVIOUS render, so each row's open state is read through the
+        # iid -> object map recorded when it was inserted (below), not by
+        # re-deriving iids from today's (possibly reordered) objects.
         previously_open = set()
         previously_closed = set()
-
-        def scan_previous_conditions(conditions, path, step_idx):
-            for j, cond_entry in enumerate(conditions):
-                if not self._is_skill_group_entry(cond_entry):
-                    continue
-                cond_iid = self._location_iid(path, step_idx, j)
-                if self.tree.exists(cond_iid) and self.tree.get_children(cond_iid):
-                    (previously_open if self.tree.item(cond_iid, "open") else previously_closed).add(id(cond_entry))
-
-        def scan_previous(entries, path):
-            for i, entry in enumerate(entries):
-                iid = self._location_iid(path + (i,), None) if isinstance(entry, ConditionGroup) \
-                    else self._location_iid(path, i)
-                if self.tree.exists(iid) and self.tree.get_children(iid):
-                    # No children -> no expand arrow was ever shown for this row, so its
-                    # "open" flag reflects nothing the user actually did. Leaving it
-                    # untracked (neither previously_open nor previously_closed) means
-                    # open_state() below falls through to default_open once this entry
-                    # gains its first child, instead of being stuck "closed" forever
-                    # just because it briefly rendered with none.
-                    (previously_open if self.tree.item(iid, "open") else previously_closed).add(id(entry))
-                if isinstance(entry, ConditionGroup):
-                    scan_previous(entry.entries, path + (i,))
-                else:
-                    scan_previous_conditions(entry.conditions, path, i)
-        scan_previous(getattr(self, "_steps_tree_render_order", []), ())
+        for iid, entry in self._steps_tree_row_objs.items():
+            if self.tree.exists(iid) and self.tree.get_children(iid):
+                # No children -> no expand arrow was ever shown for this row, so its
+                # "open" flag reflects nothing the user actually did. Leaving it
+                # untracked (neither previously_open nor previously_closed) means
+                # open_state() below falls through to default_open once this entry
+                # gains its first child, instead of being stuck "closed" forever
+                # just because it briefly rendered with none.
+                (previously_open if self.tree.item(iid, "open") else previously_closed).add(id(entry))
 
         def open_state(entry, default_open: bool) -> bool:
             if id(entry) in previously_closed:
@@ -439,6 +420,8 @@ class StepEditorMixin:
             return default_open
 
         self.tree.delete(*self.tree.get_children())
+        # Holds the objects themselves, so their id()s stay valid until the next render.
+        self._steps_tree_row_objs = {}
 
         def insert_entries(entries, path):
             parent_iid = self._location_iid(path, None)
@@ -448,11 +431,11 @@ class StepEditorMixin:
                     group_iid = self._location_iid(group_path, None)
                     self.tree.insert(parent_iid, tk.END, iid=group_iid, text=self._condition_summary(entry.condition),
                                       values=("", "", "", "", "", ""), open=open_state(entry, bool(entry.entries)))
+                    self._steps_tree_row_objs[group_iid] = entry
                     insert_entries(entry.entries, group_path)
                 else:
                     self._insert_step_row(parent_iid, self._location_iid(path, i), entry, open_state)
         insert_entries(self.editing_steps, ())
-        self._steps_tree_render_order = list(self.editing_steps)
 
     def _insert_step_row(self, parent_iid: str, step_iid: str, step, open_state):
         label, key_col = self._step_row_text_and_key(step)
@@ -460,12 +443,14 @@ class StepEditorMixin:
                           values=(key_col, step.delay_ms, step.jitter_ms, step.hold_ms,
                                   step.hold_jitter_ms, step.repeat_count),
                           open=open_state(step, bool(step.conditions)), tags=self._step_row_tags(step))
+        self._steps_tree_row_objs[step_iid] = step
         for j, entry in enumerate(step.conditions):
             cond_iid = f"{step_iid}-cond-{j}"
             if self._is_skill_group_entry(entry):
                 self.tree.insert(step_iid, tk.END, iid=cond_iid, text=self._skill_group_summary(entry),
                                   values=("", "", "", "", "", ""),
                                   open=open_state(entry, bool(entry.conditions)))
+                self._steps_tree_row_objs[cond_iid] = entry
                 for k, child in enumerate(entry.conditions):
                     self.tree.insert(cond_iid, tk.END, iid=f"{cond_iid}-sub-{k}",
                                       text=self._condition_summary(child), values=("", "", "", "", "", ""))
@@ -602,6 +587,10 @@ class StepEditorMixin:
         return f"Skill Group: {name}{action_label} ({logic_label}, {count} condition{'' if count == 1 else 's'}){extra}"
 
     def _on_select_step(self, _event):
+        # The condition editor still shows the previously selected object --
+        # write its edits back onto that object (by identity) before repopulating.
+        if not self._apply_pending_gate_edits():
+            self.status_var.set("Discarded an unsaved, invalid condition edit.")
         self._commit_previous_step_edits_if_changed()
         # Everything below is the code populating the form from whatever's
         # newly selected, not the user typing/clicking -- suppressed so it
@@ -717,8 +706,10 @@ class StepEditorMixin:
                                        original_key=step.key, alt_key=step.alt_key, enabled=step.enabled)
         if parsed is None:
             self.status_var.set(f"Discarded an unsaved, invalid edit to '{step.name or step.key or 'a step'}'.")
+            self._clear_form_errors()  # discarded -- don't leave its error up for _confirm_leave_unsaveable_rotation
             return
         replace_step_fields(step, parsed)
+        self._selected_step_core_snapshot = self._core_step_form_snapshot()
         self._update_step_row(location)
 
     def _core_step_form_snapshot(self) -> tuple:
@@ -811,10 +802,10 @@ class StepEditorMixin:
         """If a tree row is currently selected, Add Step/Add Sleep must not
         silently read whatever _on_select_step loaded into the form as if it
         were a fresh step -- that's how "Add Step" used to end up cloning
-        whatever's highlighted. Only reset if the core fields are untouched
-        since selecting -- if the user *did* edit them, that's left exactly
-        as they left it, carried forward into the new step, rather than
-        silently discarded. No-op entirely if nothing is selected, so typing
+        whatever's highlighted. Edits to the selected step are flushed (saved)
+        onto that step first, so the form then matches it and is reset; only
+        an edit that couldn't be applied (invalid) is left in the form, carried
+        into the new step rather than discarded. No-op entirely if nothing is selected, so typing
         values and clicking Add Step repeatedly to add several
         similarly-timed steps still works. (Conditions have no staged form
         state to discard here -- they live directly on Step objects, and
@@ -822,11 +813,13 @@ class StepEditorMixin:
         the normal _on_select_step path.)"""
         if not self.tree.selection():
             return
+        # Apply (and save) any still-debounced edit onto the selected step/
+        # condition first, so it lands there rather than in the new step.
+        self._flush_pending_autosave()
         # Clearing the selection fires <<TreeviewSelect>> like any other selection
         # change, which would otherwise make _on_select_step auto-commit the form
-        # onto the step being navigated away from -- exactly what this method's own
-        # docstring says must NOT happen (values the user touched are meant to carry
-        # forward into a new step, not get written back onto the old one).
+        # onto the step being navigated away from (an invalid edit left in the form
+        # is meant to carry into the new step, not be written back onto the old one).
         #
         # The event is delivered asynchronously (after this method returns), so a
         # flag set and cleared around selection_remove() can't suppress it.

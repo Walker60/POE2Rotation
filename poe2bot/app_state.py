@@ -55,8 +55,10 @@ def load_state() -> dict:
     try:
         with open(STATE_PATH, "r", encoding="utf-8") as f:
             data = json.load(f)
-    except (OSError, ValueError):
+    except (OSError, ValueError, AttributeError, TypeError):
         return dict(_DEFAULT_STATE)
+    if not isinstance(data, dict):
+        return dict(_DEFAULT_STATE)  # valid JSON but not an object (e.g. a list or null)
     active_folder = data.get("active_folder")
     if not isinstance(active_folder, str):
         active_folder = None
@@ -113,4 +115,6 @@ def save_state(active_folder, active_device: str, controller_type: str, theme: s
             "require_game_focus": require_game_focus, "screen_grab_hotkey": screen_grab_hotkey,
             "bot_toggle_hotkey": bot_toggle_hotkey,
         }, f, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp_path, STATE_PATH)

@@ -67,6 +67,7 @@ class RotationRunner:
         # _run/_run_once/_fire_repeats, all on this runner's own thread.
         self._step_last_fired = {}
         self._thread = None
+        self._start_stop_lock = threading.Lock()  # guards start()/stop() only; never held while joining
         # Loop-mode-only lap stats -- logged to Activity on each full pass so a
         # rotation's actual cycle time is visible without instrumenting it by hand.
         # Meaningless (never touched) for "once" mode.
@@ -88,22 +89,24 @@ class RotationRunner:
         return self._thread is not None and self._thread.is_alive()
 
     def start(self):
-        if self.is_running:
-            return
-        self._stop_event.clear()
-        self._stop_requested = False
-        self._reset_requested = False
-        self._pause_requested = False
-        self._paused.clear()
-        self._current_path = ()
-        self._hold_active = True
-        self._thread = threading.Thread(
-            target=self._run, name=f"rotation-{self.rotation.name}", daemon=True)
-        self._thread.start()
+        with self._start_stop_lock:  # check-then-act: two threads must not both start one
+            if self.is_running:
+                return
+            self._stop_event.clear()
+            self._stop_requested = False
+            self._reset_requested = False
+            self._pause_requested = False
+            self._paused.clear()
+            self._current_path = ()
+            self._hold_active = True
+            self._thread = threading.Thread(
+                target=self._run, name=f"rotation-{self.rotation.name}", daemon=True)
+            self._thread.start()
 
     def stop(self):
-        self._stop_requested = True
-        self._stop_event.set()
+        with self._start_stop_lock:  # so a racing start() can't clear this stop right after it's set
+            self._stop_requested = True
+            self._stop_event.set()
 
     def end_hold(self):
         """Marks this rotation's trigger hotkey as physically released -- see
@@ -226,11 +229,18 @@ class RotationRunner:
                     self._reset_requested = False
                     self._stop_event.clear()
                     resume_index = ()
+                    self._current_path = ()  # so a pause during the reset delay resumes from step 1
                     self._step_last_fired.clear()
                     self._lap_count = 0
                     self._lap_started_at = time.perf_counter()
                     if self.rotation.reset_delay_ms > 0 and not self._wait_reset_delay():
                         break  # a genuine stop() arrived during the reset delay
+                    if self._pause_requested and not self._reset_requested:
+                        # A pause that landed alongside this reset (or during its delay)
+                        # takes effect now, from step 1 -- not deferred to the pass's end.
+                        self._stop_event.clear()
+                        if not self._do_pause():
+                            break  # a genuine stop() arrived while paused
                     continue
                 if self._pause_requested:
                     # _pause_requested is cleared inside _do_pause, only AFTER _paused is
@@ -521,11 +531,14 @@ class RotationRunner:
         condition_hold = _condition_override(hold_condition, "hold_ms")
         base_hold = hold_override if hold_override is not None else (
             condition_hold if condition_hold is not None else step.hold_ms)
-        key_kind = hotkeys.classify(step.key)
+        # Read once: the GUI can swap step.key in place (device switch) mid-hold, and
+        # the release must match what was actually pressed.
+        key = step.key
+        key_kind = hotkeys.classify(key)
         is_controller = key_kind == "controller"
         is_mouse = key_kind == "mouse"
-        button = controller.controller_button_of(step.key) if is_controller else None
-        mouse_button = hotkeys.mouse_button_of(step.key) if is_mouse else None
+        button = controller.controller_button_of(key) if is_controller else None
+        mouse_button = hotkeys.mouse_button_of(key) if is_mouse else None
         # A virtual controller report has no OS-level input queue the way keyboard.send()'s
         # discrete KEYDOWN/KEYUP messages do -- an instant press+release risks the game's
         # next input poll never observing it. Force a controller tap through the hold
@@ -539,7 +552,7 @@ class RotationRunner:
             if step.hold_jitter_ms:
                 hold += random.uniform(-step.hold_jitter_ms, step.hold_jitter_ms)
             hold = max(0, hold)
-            log.debug(f"[{self.rotation.name}] key={step.key} hold_ms={hold:.0f}"
+            log.debug(f"[{self.rotation.name}] key={key} hold_ms={hold:.0f}"
                       + (" (hold override)" if condition_hold is not None else ""))
             try:
                 if is_controller:
@@ -547,7 +560,7 @@ class RotationRunner:
                 elif is_mouse:
                     mouse.press(button=mouse_button)
                 else:
-                    keyboard.press(step.key)
+                    keyboard.press(key)
                 self._stop_event.wait(timeout=hold / 1000)
             finally:
                 if is_controller:
@@ -555,18 +568,18 @@ class RotationRunner:
                 elif is_mouse:
                     mouse.release(button=mouse_button)
                 else:
-                    keyboard.release(step.key)
+                    keyboard.release(key)
             self._notify_activity(
-                f"Held '{step.key}' {hold:.0f}ms"
+                f"Held '{key}' {hold:.0f}ms"
                 + (" (hold override)" if condition_hold is not None else ""))
         else:
             # is_controller is always False here -- forced into the branch above otherwise.
-            log.debug(f"[{self.rotation.name}] key={step.key} (tap)")
+            log.debug(f"[{self.rotation.name}] key={key} (tap)")
             if is_mouse:
                 mouse.click(button=mouse_button)
             else:
-                keyboard.send(step.key)
-            self._notify_activity(f"Tapped '{step.key}'")
+                keyboard.send(key)
+            self._notify_activity(f"Tapped '{key}'")
 
     def _sleep_delay(self, step: Step, hold_condition: Optional[Union[Condition, SkillConditionGroup]] = None) -> bool:
         condition_delay = _condition_override(hold_condition, "delay_ms")
@@ -626,9 +639,19 @@ class RotationManager:
         self._activity_callback = on_activity
         self._runners = {}
         self._status = {}
+        self._retired = []  # unloaded runners whose thread may still be alive -- see join_all
 
-    def _handle_status(self, name: str, status: str):
-        self._status[name] = status
+    def _handle_status(self, runner: RotationRunner, name: str, status: str):
+        current = self._runners.get(name)
+        if current is not None and current is not runner:
+            # A replaced runner's late update must not overwrite its successor's
+            # status, except its final idle while the successor hasn't started:
+            # otherwise the GUI keeps showing it running.
+            if status == STATUS_IDLE and not current.is_running and self._external_callback:
+                self._external_callback(name, status)
+            return
+        if current is runner:
+            self._status[name] = status
         if self._external_callback:
             self._external_callback(name, status)
 
@@ -638,15 +661,25 @@ class RotationManager:
 
     def load(self, rotation: Rotation):
         self.unload(rotation.name)
-        self._runners[rotation.name] = RotationRunner(
-            rotation, on_status_change=self._handle_status, on_activity=self._handle_activity)
+        runner = RotationRunner(rotation, on_activity=self._handle_activity)
+        runner.on_status_change = lambda name, status: self._handle_status(runner, name, status)
+        self._runners[rotation.name] = runner
         self._status[rotation.name] = STATUS_IDLE
 
-    def unload(self, name: str):
+    def unload(self, name: str, join_timeout_s: float = 0.0):
         runner = self._runners.pop(name, None)
+        self._status.pop(name, None)
         if runner:
             runner.stop()
-        self._status.pop(name, None)
+            thread = runner._thread
+            # Not joined by default: this runs on the Tk thread on every autosave.
+            # A runner still winding down is kept in _retired for join_all.
+            # Never join from the runner's own thread (would always time out).
+            if join_timeout_s > 0 and thread is not None and thread is not threading.current_thread():
+                thread.join(join_timeout_s)
+            self._retired = [r for r in self._retired if r.is_running]
+            if runner.is_running:
+                self._retired.append(runner)
 
     def trigger(self, name: str):
         runner = self._runners.get(name)
@@ -709,7 +742,7 @@ class RotationManager:
         its own thread's finally block. Called on shutdown/restart so the process
         never exits with a synthesized key or button still held down."""
         deadline = time.perf_counter() + timeout_s
-        for runner in list(self._runners.values()):
+        for runner in list(self._runners.values()) + list(self._retired):
             thread = runner._thread
             if thread is not None and thread.is_alive():
                 thread.join(max(0.0, deadline - time.perf_counter()))

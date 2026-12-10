@@ -178,7 +178,7 @@ class ConditionsMixin:
         self.tree.selection_set(self._location_iid(group_path, step_idx, cond_idx, len(children) - 1))
         self._autosave()
 
-    def _on_tree_double_click(self, _event):
+    def _on_tree_double_click(self, event):
         """Double-clicking a condition row recalibrates its match in place
         (same capture flow as adding one, but replacing rather than
         appending) -- everything else about it (name, action, negate,
@@ -195,10 +195,13 @@ class ConditionsMixin:
         conditions, each recalibrated via its own row -- Tk's native
         double-click still toggles that row's expand/collapse afterward,
         exactly like a plain step row today."""
-        selection = self.tree.selection()
-        if not selection:
+        # The row under the pointer, not the selection (which may be a different row).
+        if self.tree.identify_region(event.x, event.y) not in ("tree", "cell"):
             return
-        parsed = self._parse_tree_iid(selection[0])
+        iid = self.tree.identify_row(event.y)
+        if not iid:
+            return
+        parsed = self._parse_tree_iid(iid)
         if parsed is None:
             return
         group_path, step_idx, cond_idx, subcond_idx = parsed

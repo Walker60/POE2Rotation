@@ -255,12 +255,25 @@ class RotationListMixin:
                 old_active_folder == folder_path or old_active_folder.startswith(folder_path + "/")):
             self.active_folder = new_path + old_active_folder[len(folder_path):]
             self.active_folder_var.set(self.active_folder or "(All Folders)")
+        moved = []
         for rotation in affected:
             old_folder = rotation.folder
             was_active = folder_in_scope(old_folder, old_active_folder) and rotation.enabled
             new_folder = planned[rotation.name]
             rotation.folder = new_folder
-            storage.move_rotation(rotation, rotation.name, old_folder)
+            try:
+                storage.move_rotation(rotation, rotation.name, old_folder)
+            except OSError as e:
+                rotation.folder = old_folder
+                self._abort_folder_rename(moved, old_active_folder)
+                messagebox.showerror(
+                    "Rename Folder failed",
+                    f"Could not move '{rotation.name}': {e}\n\n"
+                    + (f"{len(moved)} rotation(s) already moved to '{new_path}' stay there; "
+                       "the rest are still in the old folder." if moved else "Nothing was moved."))
+                self._refresh_rotation_tree()
+                return
+            moved.append(rotation)
             if rotation.name == self.editing_original_name:
                 self.folder_var.set(new_folder)
             self._reconcile_hotkey_scope(rotation, was_active)
@@ -271,6 +284,20 @@ class RotationListMixin:
         storage.move_folder_remainder(folder_path, new_path)
         self._persist_app_state()
         self._refresh_rotation_tree()
+
+    def _abort_folder_rename(self, moved: list, old_active_folder):
+        """A partly-failed _rename_folder: puts the Active Folder back (its
+        rename only made sense if everything moved), re-reconciling the
+        rotations that did move, whose hotkeys were judged against the new
+        scope."""
+        if self.active_folder == old_active_folder:
+            return
+        renamed_active = self.active_folder
+        self.active_folder = old_active_folder
+        self.active_folder_var.set(self.active_folder or "(All Folders)")
+        for rotation in moved:
+            self._reconcile_hotkey_scope(
+                rotation, folder_in_scope(rotation.folder, renamed_active) and rotation.enabled)
 
     def _move_selected_to_folder(self):
         """Moves every currently-selected rotation to one destination folder in
@@ -306,7 +333,13 @@ class RotationListMixin:
             old_folder = rotation.folder
             was_active = self._folder_in_scope(old_folder) and rotation.enabled
             rotation.folder = new_path
-            storage.move_rotation(rotation, name, old_folder)
+            try:
+                storage.move_rotation(rotation, name, old_folder)
+            except OSError as e:
+                rotation.folder = old_folder
+                messagebox.showerror(
+                    "Move failed", f"Could not move '{name}': {e}\n\nRotations after it were not moved.")
+                break
             if name == self.editing_original_name:
                 self.folder_var.set(new_path)
             self._reconcile_hotkey_scope(rotation, was_active)
@@ -328,6 +361,8 @@ class RotationListMixin:
             self.pending_cancel_key = rotation.cancel_key
             self.pending_reset_key = rotation.reset_key
             self.pending_pause_key = rotation.pause_key
+            self.pending_alt_keys = (rotation.alt_hotkey, rotation.alt_cancel_key,
+                                     rotation.alt_reset_key, rotation.alt_pause_key)
             self.editing_steps = copy.deepcopy(rotation.steps)
             self.name_var.set(rotation.name)
             self.folder_var.set(rotation.folder)
@@ -412,11 +447,14 @@ class RotationListMixin:
             self._new_rotation()
 
     def _copy_rotation(self):
-        name = self._selected_rotation_name()
-        if name is None:
+        if self._selected_rotation_name() is None:
             messagebox.showinfo("No rotation selected", "Select a rotation in the list first.")
             return
         if not self._confirm_leave_unsaveable_rotation():
+            return
+        # Read only now: the flush above may have renamed the selected rotation.
+        name = self._selected_rotation_name()
+        if name not in self.rotations:
             return
         original = self.rotations[name]
         duplicate = Rotation(
@@ -465,10 +503,18 @@ class RotationListMixin:
         # otherwise flush a pending debounced edit straight back onto disk under
         # this same (just-deleted) name, silently undoing the delete.
         self._discard_pending_autosave()
-        rotation = self.rotations.pop(name)
+        rotation = self.rotations[name]
+        try:
+            # Trashed in keyboard orientation, recorded so restore can match the live device.
+            storage.trash_rotation(name, rotation.folder,
+                                   rotation_data=self._keyboard_oriented_copy(rotation).to_dict(),
+                                   keys_oriented="keyboard")
+        except OSError as e:
+            messagebox.showerror("Delete failed", f"Could not delete '{name}': {e}")
+            return
+        self.rotations.pop(name)
         self._clear_rotation_hotkeys(name)
         self.rotation_manager.unload(name)
-        storage.trash_rotation(name, rotation.folder)
         self._refresh_rotation_tree()
         self._new_rotation()
         self._sweep_templates()
@@ -497,7 +543,18 @@ class RotationListMixin:
                     f"'{pending.name}' would save to the same file as '{other.name}' in "
                     f"'{other.folder or '(ungrouped)'}' -- rename or move that one first.")
                 return
-        restored = storage.restore_last_trashed()
+        # A trash file without the orientation marker predates it: it holds the
+        # keys as they were live then, most likely the current device -- no swap.
+        oriented = storage.trashed_rotation_keys_oriented()
+        needs_swap = oriented is not None and oriented != self.active_device
+        try:
+            restored = storage.restore_last_trashed(
+                prepare=self._swap_device_keys if needs_swap else None)
+        except OSError as e:
+            messagebox.showerror("Restore failed", f"Could not restore '{pending.name}': {e}")
+            return
+        if restored is None:
+            return
         self.rotations[restored.name] = restored
         self.rotation_manager.load(restored)
         if self._rotation_hotkeys_should_be_live(restored):
@@ -505,14 +562,27 @@ class RotationListMixin:
         self._refresh_rotation_tree()
         messagebox.showinfo("Restored", f"'{restored.name}' restored to '{restored.folder or '(ungrouped)'}'.")
 
+    def _keyboard_oriented_copy(self, rotation: Rotation) -> Rotation:
+        """A deep copy of `rotation` with its Keyboard keys in hotkey/key and
+        Controller keys in alt_* -- the orientation the trash slot and export
+        bundles are written in (recorded as storage.KEYS_ORIENTED_KEY), so
+        restore/import can swap to whichever device is active then."""
+        oriented = copy.deepcopy(rotation)
+        if self.active_device != "keyboard":
+            self._swap_device_keys(oriented)
+        return oriented
+
     def _on_export_rotation_clicked(self):
         """Bundles the selected rotation's JSON plus every image-match
         template it references into one zip file the user picks a
         destination for -- see storage.export_rotation_bundle. Native
         (unthemed) file-save dialog: platform file pickers are expected to
         look like the OS, not the app."""
+        # Export what's on screen, not what was last saved; read the name
+        # after, since the flush may rename it.
+        self._flush_pending_autosave()
         name = self._selected_rotation_name()
-        if name is None:
+        if name is None or name not in self.rotations:
             messagebox.showinfo("No rotation selected", "Select a rotation in the list first.")
             return
         dest_path = filedialog.asksaveasfilename(
@@ -521,7 +591,8 @@ class RotationListMixin:
         if not dest_path:
             return
         try:
-            storage.export_rotation_bundle(self.rotations[name], dest_path)
+            storage.export_rotation_bundle(self._keyboard_oriented_copy(self.rotations[name]), dest_path,
+                                           keys_oriented="keyboard")
         except OSError as e:
             messagebox.showerror("Export failed", f"Could not write '{dest_path}':\n{e}")
             return
@@ -534,12 +605,14 @@ class RotationListMixin:
         keybinds mean nothing on this machine, and silently reusing them
         risks colliding with (or shadowing) whatever those same keys
         already do for one of this user's OWN rotations."""
+        if not self._confirm_leave_unsaveable_rotation():
+            return
         src_path = filedialog.askopenfilename(
             parent=self, title="Import Rotation", filetypes=[("Rotation bundle", "*.zip"), ("All files", "*.*")])
         if not src_path:
             return
         try:
-            rotation = storage.import_rotation_bundle(src_path)
+            rotation, oriented = storage.import_rotation_bundle(src_path)
         except Exception as e:
             # Deliberately broad -- this accepts an arbitrary externally-sourced
             # file, which can fail in any of zipfile's/json's/Rotation.from_dict's
@@ -549,6 +622,9 @@ class RotationListMixin:
             messagebox.showerror("Import failed", f"Could not import '{src_path}':\n{e}")
             return
         rotation.name = self._unique_rotation_name(rotation.name)
+        # A bundle without the marker predates it; its keys are left as they are.
+        if oriented is not None and oriented != self.active_device:
+            self._swap_device_keys(rotation)
         rotation.hotkey = rotation.alt_hotkey = None
         rotation.cancel_key = rotation.alt_cancel_key = None
         rotation.reset_key = rotation.alt_reset_key = None

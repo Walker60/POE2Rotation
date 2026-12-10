@@ -15,6 +15,7 @@ and offers the bundle for this platform (see _PLATFORM below) when the
 release is newer. The download is verified against its .sha256 file before
 anything is extracted.
 """
+import atexit
 import hashlib
 import json
 import os
@@ -94,7 +95,7 @@ class UpdateCheckFailed(Exception):
 
 
 class UpdateInfo:
-    def __init__(self, version: str, download_url: str, published_at: str, checksum_url: str = "",
+    def __init__(self, version: str, download_url: str, published_at: str, checksum_url: str,
                  notes: str = ""):
         self.version = version
         self.download_url = download_url
@@ -214,10 +215,11 @@ def _copy_user_data(old_dir: str, new_dir: str) -> None:
 
 
 # True once download_and_install() has fully staged poe2bot.new during THIS
-# process's lifetime (Windows only -- Linux swaps immediately). Gates
+# process's lifetime. Gates restart_into_new_version()'s Linux swap and
 # apply_staged_update_on_exit(), so a half-written leftover poe2bot.new from
 # some earlier crashed attempt is never swapped in.
 _staged_this_session = False
+_linux_exit_swap_registered = False
 
 
 def download_and_install(update_info: "UpdateInfo", progress_callback=None) -> None:
@@ -240,10 +242,12 @@ def download_and_install(update_info: "UpdateInfo", progress_callback=None) -> N
     restart_into_new_version():
 
     - On Linux, swapping poe2bot.new in for the running install_dir is a
-      plain directory RENAME, safe to do to a still-running process's own
-      directory because open file descriptors/mappings are keyed by inode,
-      not path -- so restart_into_new_version() does the rename-swap itself,
-      in-process, then execs straight into the result.
+      plain directory RENAME, so restart_into_new_version() does it itself,
+      in-process, then execs straight into the result. It's deferred until
+      then (or exit, see apply_staged_update_on_exit) rather than done here:
+      a process that keeps running after the swap would read its later
+      first-time imports out of the NEW bundle's archive at the old one's
+      offsets, and log into a deleted folder.
     - On Windows, a directory a running exe's OWN files live in (not just
       the exe, but every DLL it has loaded out of that same folder --
       python3XX.dll, Tcl/Tk, etc.) routinely can't be renamed or deleted
@@ -269,6 +273,11 @@ def download_and_install(update_info: "UpdateInfo", progress_callback=None) -> N
     for stale_dir in (new_dir, old_dir):
         if os.path.isdir(stale_dir):
             shutil.rmtree(stale_dir, ignore_errors=True)
+        # A partial leftover would make every later swap's rename fail.
+        if os.path.exists(stale_dir):
+            raise UpdateCheckFailed(
+                f"Could not remove the leftover folder {stale_dir} from an earlier update "
+                f"(a file in it may be in use). Delete it yourself, then try again.")
 
     with tempfile.TemporaryDirectory(prefix="poe2bot-update-") as tmp_dir:
         archive_path = os.path.join(tmp_dir, "update" + _ASSET_SUFFIX)
@@ -320,31 +329,23 @@ def download_and_install(update_info: "UpdateInfo", progress_callback=None) -> N
         # shutil.move falls back to copy+delete in that case.
         shutil.move(extracted_app_dir, new_dir)
         _copy_user_data(install_dir, new_dir)
+        if _PLATFORM != "win32":
+            # Marks the staged build complete, so the next startup can apply it if
+            # this process never reaches the exit swap (terminal closed, killed).
+            with open(os.path.join(new_dir, _STAGED_MARKER), "w") as f:
+                f.write("ok\n")
 
-    if _PLATFORM == "win32":
-        _staged_this_session = True
-    else:
-        # Linux can swap right now -- see this function's own docstring for
-        # why that's safe. Done here (rather than deferred to
-        # restart_into_new_version(), like Windows) so the update has
-        # already fully taken effect on disk even if the user never clicks
-        # "restart now" on the dialog that follows -- the NEXT time they
-        # launch the app at all, by any means, it's already the new version.
-        os.rename(install_dir, old_dir)
-        os.rename(new_dir, install_dir)
-        # Safe immediately: new_dir (now living at install_dir) already has
-        # its own copy of everything _USER_DATA_ENTRIES names, so old_dir
-        # holds nothing that isn't also preserved above -- ignore_errors=True
-        # matches the stale-leftover cleanup above, since a failed delete
-        # here means only "still there next launch," not a failed update.
-        shutil.rmtree(old_dir, ignore_errors=True)
+    _staged_this_session = True
+
+
+_STAGED_MARKER = ".staged-complete"
 
 
 def cleanup_stale_update() -> None:
     """Removes a leftover poe2bot.old directory, if one somehow still exists
     at startup -- meant to be called once, early, every time the app starts.
-    Normally a no-op: on Linux, download_and_install() deletes old_dir
-    itself right after swapping; on Windows, restart_into_new_version()'s
+    Normally a no-op: on Linux, _swap_linux() deletes old_dir itself right
+    after swapping; on Windows, restart_into_new_version()'s
     detached helper script deletes it right after ITS swap, once this
     process (the one it was waiting on) has actually exited -- either way,
     old_dir shouldn't still be there by the next launch. This exists purely
@@ -358,7 +359,26 @@ def cleanup_stale_update() -> None:
     if not getattr(sys, "frozen", False):
         return
     install_dir = os.path.dirname(os.path.abspath(sys.executable))
+    new_dir = os.path.join(os.path.dirname(install_dir), "poe2bot.new")
     old_dir = os.path.join(os.path.dirname(install_dir), "poe2bot.old")
+    if _PLATFORM != "win32" and os.path.isdir(new_dir):
+        if os.path.isfile(os.path.join(new_dir, _STAGED_MARKER)):
+            # A complete update whose exit swap never ran: apply it now and
+            # restart into it before anything else loads from this build.
+            log.info(f"Applying an update staged by a previous session: {new_dir}")
+            try:
+                _swap_linux(delete_old=False)
+            except OSError as e:
+                log.warning(f"Could not apply the staged update: {e}")
+            else:
+                try:
+                    os.execv(sys.executable, [sys.executable] + sys.argv[1:])
+                except OSError as e:
+                    log.warning(f"Could not start the updated build, rolling back: {e}")
+                    _unswap_linux()
+        else:
+            log.info(f"Removing an incomplete staged update: {new_dir}")
+            shutil.rmtree(new_dir, ignore_errors=True)
     if os.path.isdir(old_dir):
         log.info(f"Removing leftover update directory from a previous install: {old_dir}")
         shutil.rmtree(old_dir, ignore_errors=True)
@@ -403,29 +423,100 @@ def restart_into_new_version() -> None:
     branch below for exactly how); raises OSError if it can't even get that
     far (callers should treat that as "please restart the app yourself,"
     not retry)."""
+    global _staged_this_session
     if _PLATFORM == "win32":
         _swap_windows(relaunch=True)
         os._exit(0)
-    # Linux: download_and_install() already did the actual swap (see its own
-    # docstring for why that's safe here) -- sys.executable now names a path
-    # whose contents are the NEW build, so this is a genuine in-place restart
+    # Linux: swap in-process right before exec'ing, so nothing runs out of the
+    # swapped folder in between -- sys.executable then names a path whose
+    # contents are the NEW build, so this is a genuine in-place restart
     # into it, not a separate subprocess/relaunch. os.execv is implemented on
     # Windows too (via the C runtime's own process-overlay support, not
     # emulated by spawning-and-waiting) but isn't used there -- see
     # _swap_windows() for why Windows needs a different approach.
-    os.execv(sys.executable, [sys.executable] + sys.argv[1:])
+    if not _staged_this_session:
+        os.execv(sys.executable, [sys.executable] + sys.argv[1:])
+    # Keep poe2bot.old until exec succeeds (the new process's
+    # cleanup_stale_update deletes it), so a failed exec can roll back.
+    _swap_linux(delete_old=False)
+    _staged_this_session = False  # an execv failure must not re-swap on exit
+    try:
+        os.execv(sys.executable, [sys.executable] + sys.argv[1:])
+    except OSError:
+        if _unswap_linux():
+            _staged_this_session = True
+        raise
+
+
+def _unswap_linux() -> bool:
+    """Undoes _swap_linux(delete_old=False): the new build back to poe2bot.new,
+    poe2bot.old back to install_dir. Returns whether it succeeded."""
+    install_dir = os.path.dirname(os.path.abspath(sys.executable))
+    parent_dir = os.path.dirname(install_dir)
+    try:
+        os.rename(install_dir, os.path.join(parent_dir, "poe2bot.new"))
+        os.rename(os.path.join(parent_dir, "poe2bot.old"), install_dir)
+        return True
+    except OSError as e:
+        log.error(f"Could not roll back the update swap: {e}")
+        return False
+
+
+def _swap_linux(delete_old: bool = True) -> None:
+    """Renames poe2bot.new into install_dir's place (re-copying user data
+    first, as _swap_windows does), rolling back if the second rename fails.
+    Raises OSError with install_dir left as the old build on failure."""
+    install_dir = os.path.dirname(os.path.abspath(sys.executable))
+    parent_dir = os.path.dirname(install_dir)
+    new_dir = os.path.join(parent_dir, "poe2bot.new")
+    old_dir = os.path.join(parent_dir, "poe2bot.old")
+    if not os.path.isdir(new_dir):
+        raise OSError(f"staged update folder is missing: {new_dir}")
+    _copy_user_data(install_dir, new_dir)
+    shutil.rmtree(old_dir, ignore_errors=True)
+    os.rename(install_dir, old_dir)
+    try:
+        os.rename(new_dir, install_dir)
+    except OSError:
+        os.rename(old_dir, install_dir)
+        raise
+    try:
+        os.remove(os.path.join(install_dir, _STAGED_MARKER))
+    except OSError:
+        pass
+    if delete_old:
+        # ignore_errors: a failed delete only means "still there next launch"
+        # (cleanup_stale_update retries it), not a failed update.
+        shutil.rmtree(old_dir, ignore_errors=True)
+
+
+def _swap_linux_at_exit() -> None:
+    if not _staged_this_session:
+        return
+    try:
+        _swap_linux()
+    except OSError as e:
+        log.warning(f"Could not apply the downloaded update on exit: {e}")
 
 
 def apply_staged_update_on_exit() -> None:
-    """Windows only: if an update was downloaded this session but the user
-    declined "Restart now?", hand the swap to the same detached helper
-    restart_into_new_version() uses -- minus the relaunch -- so it takes
-    effect once this process exits normally. Without this, declining left
-    poe2bot.new sitting unused forever while the dialog had already said
-    "Updated". Call only after pending saves are flushed (user data is
-    re-copied here). Best-effort: any failure just leaves the old build in
-    place, logged."""
-    if _PLATFORM != "win32" or not _staged_this_session:
+    """If an update was downloaded this session but the user declined
+    "Restart now?", arrange for it to take effect once this process exits
+    normally. Without this, declining left poe2bot.new sitting unused
+    forever while the dialog had already said "Updated". Windows: hands the
+    swap to the same detached helper restart_into_new_version() uses, minus
+    the relaunch. Linux: registers _swap_linux to run via atexit, i.e. after
+    the Tk mainloop has returned, so nothing imports or logs out of the
+    swapped folder afterward. Call only after pending saves are flushed (user
+    data is re-copied at swap time). Best-effort: any failure just leaves the
+    old build in place, logged."""
+    global _linux_exit_swap_registered
+    if not _staged_this_session:
+        return
+    if _PLATFORM != "win32":
+        if not _linux_exit_swap_registered:
+            atexit.register(_swap_linux_at_exit)
+            _linux_exit_swap_registered = True
         return
     try:
         _swap_windows(relaunch=False)
@@ -434,7 +525,7 @@ def apply_staged_update_on_exit() -> None:
 
 
 def _swap_windows(relaunch: bool) -> None:
-    """Windows counterpart to the Linux branch above. Re-copies the user's
+    """Windows counterpart to _swap_linux(). Re-copies the user's
     data into poe2bot.new first -- the copy download_and_install() made is
     from when the download finished, and anything saved since (autosaves,
     settings) would otherwise stay behind in the old install, which the
@@ -445,6 +536,20 @@ def _swap_windows(relaunch: bool) -> None:
     new_dir = os.path.join(os.path.dirname(install_dir), "poe2bot.new")
     _copy_user_data(install_dir, new_dir)
     _launch_windows_swap_helper(relaunch)
+
+
+def _quote_args_for_cmd(args: "list[str]") -> str:
+    """Each argument in double quotes, so cmd treats & | < > ^ in it as text.
+    Arguments containing a quote can't be passed safely this way and are dropped."""
+    quoted = []
+    for a in args:
+        if '"' in a:
+            log.warning(f"Not passing an argument containing a quote to the relaunch: {a!r}")
+            continue
+        # Double trailing backslashes so the closing quote isn't escaped.
+        stripped = a.rstrip("\\")
+        quoted.append('"' + stripped + "\\" * (2 * (len(a) - len(stripped))) + '"')
+    return " ".join(quoted)
 
 
 def _launch_windows_swap_helper(relaunch: bool) -> None:
@@ -479,59 +584,73 @@ def _launch_windows_swap_helper(relaunch: bool) -> None:
     avoid that."""
     install_dir = os.path.dirname(os.path.abspath(sys.executable))
     parent_dir = os.path.dirname(install_dir)
-    new_dir = os.path.join(parent_dir, "poe2bot.new")
-    old_dir = os.path.join(parent_dir, "poe2bot.old")
-    install_name = os.path.basename(install_dir)
-    old_name = os.path.basename(old_dir)
-    exe_path = sys.executable
-    extra_args = " ".join(f'"{a}"' for a in sys.argv[1:])
-
-    script_path = os.path.join(tempfile.gettempdir(), f"poe2bot-update-{os.getpid()}.bat")
-    # %ERRORLEVEL% after `ren`/`rmdir` reliably reflects success/failure on
-    # every supported Windows version -- `ping -n 2 127.0.0.1 >nul` is the
+    script_name = f"poe2bot-update-{os.getpid()}.bat"
+    script_path = os.path.join(tempfile.gettempdir(), script_name)
+    # Every path reaches the script through an environment variable, never
+    # written into it: an expanded %VAR% isn't expanded again (so `%`/`!` in a
+    # path stay literal, with delayed expansion off), and env vars are
+    # Unicode, unlike a .bat file, which cmd reads in the OEM codepage. That
+    # keeps the script itself pure ASCII. cmd does still parse & | < > ^ in an
+    # expanded value, so every path is used inside quotes, and every relaunch
+    # argument is quoted too (_quote_args_for_cmd).
+    env = dict(os.environ,
+               POE2BOT_UPD_INSTALL_DIR=install_dir,
+               POE2BOT_UPD_INSTALL_NAME=os.path.basename(install_dir),
+               POE2BOT_UPD_NEW_DIR=os.path.join(parent_dir, "poe2bot.new"),
+               POE2BOT_UPD_OLD_DIR=os.path.join(parent_dir, "poe2bot.old"),
+               POE2BOT_UPD_EXE=sys.executable,
+               POE2BOT_UPD_ARGS=_quote_args_for_cmd(sys.argv[1:]))
+    # %ERRORLEVEL% after `ren` reliably reflects success/failure on every
+    # supported Windows version -- `ping -n 2 127.0.0.1 >nul` is the
     # traditional console-independent ~1s delay (NOT `timeout`, which
     # refuses to run at all without a real console, and this script runs
-    # fully detached with none). `enabledelayedexpansion` + `!RETRIES!`
-    # (not `%RETRIES%`) inside the retry block: cmd.exe substitutes a bare
-    # %VAR% for an ENTIRE parenthesized block in one pass before running any
-    # of it, so a same-block `if %RETRIES%...` right after `set /a
-    # RETRIES-=1` would still see the PRE-decrement value every time --
-    # delayed expansion (!VAR!) is the standard fix for reading a value a
-    # block just set, within that same block.
+    # fully detached with none). The retry loop uses gotos rather than a
+    # parenthesized block, so %RETRIES% is re-read each pass without
+    # delayed expansion (which would eat any `!` in the paths).
     #
     # If every retry is exhausted, :relaunch is reached WITHOUT the
-    # install_dir/new_dir swap ever having happened -- exe_path then still
+    # install_dir/new_dir swap ever having happened -- the exe then still
     # names the untouched OLD build, so `start` below just brings the app
     # back as it was rather than leaving it closed with nothing to show for
     # it; the update itself is simply abandoned for this session (retrying
-    # "Check for Updates" later tries the whole thing fresh).
+    # "Check for Updates" later tries the whole thing fresh). Likewise if the
+    # second rename fails, the old build is renamed back and relaunched, and
+    # it's only deleted once the swap fully succeeded.
     script_lines = [
         "@echo off",
-        "setlocal enabledelayedexpansion",
+        "setlocal disabledelayedexpansion",
         "set RETRIES=30",
+        'if exist "%POE2BOT_UPD_OLD_DIR%" rmdir /s /q "%POE2BOT_UPD_OLD_DIR%" 2>nul',
         ":retry_rename",
-        f'ren "{install_dir}" "{old_name}"',
-        "if errorlevel 1 (",
-        "    set /a RETRIES-=1",
-        "    if !RETRIES! leq 0 goto relaunch",
-        "    ping -n 2 127.0.0.1 >nul",
-        "    goto retry_rename",
-        ")",
-        f'ren "{new_dir}" "{install_name}"',
-        f'rmdir /s /q "{old_dir}" 2>nul',
+        'ren "%POE2BOT_UPD_INSTALL_DIR%" poe2bot.old 2>nul',
+        "if not errorlevel 1 goto renamed",
+        "set /a RETRIES-=1",
+        "if %RETRIES% leq 0 goto relaunch",
+        "ping -n 2 127.0.0.1 >nul",
+        "goto retry_rename",
+        ":renamed",
+        'ren "%POE2BOT_UPD_NEW_DIR%" "%POE2BOT_UPD_INSTALL_NAME%" 2>nul',
+        "if not errorlevel 1 goto swapped",
+        'ren "%POE2BOT_UPD_OLD_DIR%" "%POE2BOT_UPD_INSTALL_NAME%" 2>nul',
+        "goto relaunch",
+        ":swapped",
+        'rmdir /s /q "%POE2BOT_UPD_OLD_DIR%" 2>nul',
         ":relaunch",
-        *([f'start "" "{exe_path}" {extra_args}'] if relaunch else []),
-        f'del "{script_path}"',
+        *(['start "" "%POE2BOT_UPD_EXE%" %POE2BOT_UPD_ARGS%'] if relaunch else []),
+        'del "%~f0"',
     ]
-    with open(script_path, "w", newline="\r\n") as f:
+    with open(script_path, "w", encoding="ascii", newline="\r\n") as f:
         f.write("\n".join(script_lines) + "\n")
 
     subprocess.Popen(
-        ["cmd", "/c", script_path],
+        # Relative to cwd below (.\ so NoDefaultCurrentDirectoryInExePath
+        # can't skip it): keeps the command line ASCII, nothing for cmd to expand.
+        ["cmd", "/c", ".\\" + script_name],
         # NOT the inherited working directory: launched from Explorer or a
         # shortcut that is install_dir itself, and Windows refuses to rename a
         # folder any process is using as its cwd -- every `ren` retry would fail.
         cwd=tempfile.gettempdir(),
+        env=env,
         creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         close_fds=True,

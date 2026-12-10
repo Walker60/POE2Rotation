@@ -2,6 +2,7 @@ from poe2bot.gui import dialogs as messagebox
 from poe2bot.gui.action_labels import (
     GROUP_CONDITION_ACTION_LABELS, SKILL_GROUP_ACTION_LABELS, STEP_CONDITION_ACTION_LABELS,
 )
+from poe2bot.models import ConditionGroup
 
 # Every kind of thing the unified detail editor below can be showing, and the
 # Action label set/reverse-lookup each one uses -- see GateEditorMixin's own
@@ -207,44 +208,61 @@ class GateEditorMixin:
         separate apply methods (ConditionsMixin._apply_pending_condition_edits,
         SkillConditionGroupsMixin._apply_pending_skill_group_edits,
         ConditionGroupsMixin._apply_pending_group_edits) -- applies the
-        unified editor's fields onto whichever single Condition/
-        SkillConditionGroup/ConditionGroup's own condition is CURRENTLY
-        selected, re-derived fresh from the tree (via the same
-        _selected_*_location helpers the three Add-button flows already
-        use) rather than trusted from _gate_editor_kind, which only tracks
-        what's currently DISPLAYED. Called on every field change by
-        AutosaveMixin._autosave -- nothing (or the wrong thing) selected is
-        just "nothing pending to apply" (return True), not something to
-        interrupt anyone about; a parse/range failure shows inline via
-        gate_form_error_label instead of a popup, since this can now run
-        mid-keystroke."""
-        # Each branch first checks that the selected object is the one the
-        # editor is actually SHOWING: <<TreeviewSelect>> is delivered
-        # asynchronously, so right after a programmatic selection_set (Add
-        # Rotation Condition, Add Skill Condition Group, Paste, drag-drop...)
-        # the tree already points at the new row while the editor still holds
-        # the previous object's values -- applying then would copy those onto
-        # the new object. Nothing is pending in that window; the select event
-        # repopulates the editor right after.
-        location = self._selected_condition_location()
-        if location is not None:
-            if not self._gate_editor_shows(self._condition_at(*location)):
-                return True
+        unified editor's fields onto whichever Condition/SkillConditionGroup/
+        ConditionGroup it is currently SHOWING (_gate_editor_obj, located by
+        identity), regardless of what the tree selection points at now.
+        <<TreeviewSelect>> is delivered asynchronously, so the selection can
+        already be on a different row (a click, Add, Paste, drag-drop...)
+        while the form still holds the shown object's edits -- applying by
+        identity writes them where they belong instead of dropping them or
+        copying them onto the new row. Called on every field change by
+        AutosaveMixin._autosave and by StepEditorMixin._on_select_step
+        before repopulating. Nothing shown (or the object since removed) is
+        just "nothing pending to apply" (return True); a parse/range failure
+        shows inline via gate_form_error_label instead of a popup, since
+        this can run mid-keystroke."""
+        found = self._find_gate_editor_location()
+        if found is None:
+            return True
+        kind, location = found
+        if kind == "condition":
             return self._apply_pending_condition_fields(location)
-        group_path = self._selected_group_location()
-        if group_path is not None:
-            if not self._gate_editor_shows(self._group_at(group_path)):
-                return True
-            return self._apply_pending_rotation_group_fields(group_path)
-        skill_group_location = self._selected_skill_group_location()
-        if skill_group_location is not None:
-            if not self._gate_editor_shows(self._skill_group_at(*skill_group_location)):
-                return True
-            return self._apply_pending_skill_group_fields(skill_group_location)
-        return True
+        if kind == "skill_group":
+            return self._apply_pending_skill_group_fields(location[:3])
+        return self._apply_pending_rotation_group_fields(location)
 
-    def _gate_editor_shows(self, obj) -> bool:
-        return getattr(self, "_gate_editor_obj", None) is obj
+    def _find_gate_editor_location(self):
+        """(kind, location) of _gate_editor_obj within editing_steps, by
+        identity -- location is a 4-tuple for "condition", a 4-tuple whose
+        first three items address the group for "skill_group", or a
+        group_path for "rotation_group" -- or None if nothing is shown or it
+        is no longer present."""
+        obj = getattr(self, "_gate_editor_obj", None)
+        if obj is None or self._gate_editor_kind is None:
+            return None
+
+        def search(entries, path):
+            for i, entry in enumerate(entries):
+                if isinstance(entry, ConditionGroup):
+                    if entry is obj:
+                        return "rotation_group", path + (i,)
+                    found = search(entry.entries, path + (i,))
+                    if found is not None:
+                        return found
+                    continue
+                for c, cond_entry in enumerate(entry.conditions):
+                    if cond_entry is obj:
+                        kind = "skill_group" if self._is_skill_group_entry(cond_entry) else "condition"
+                        return kind, (path, i, c, None)
+                    if self._is_skill_group_entry(cond_entry):
+                        for k, child in enumerate(cond_entry.conditions):
+                            if child is obj:
+                                return "condition", (path, i, c, k)
+            return None
+        found = search(self.editing_steps, ())
+        if found is None or found[0] != self._gate_editor_kind:
+            return None
+        return found
 
     def _apply_gate_numeric_fields(self):
         """Parses/validates the shared Wait Timeout / Hold override / Delay

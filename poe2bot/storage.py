@@ -5,7 +5,10 @@ import zipfile
 from typing import Optional
 
 from poe2bot import config, templates
+from poe2bot.log_setup import get_logger
 from poe2bot.models import Rotation, iter_conditions
+
+log = get_logger()
 
 _ILLEGAL_FOLDER_CHARS = re.compile(r'[<>:"|?*\\\x00-\x1f]')
 
@@ -116,10 +119,11 @@ def _try_load_rotation(path: str) -> Optional[Rotation]:
     TypeError included alongside the obvious parse-failure types because
     dict.get(key, default) only substitutes `default` when `key` is *absent*
     -- an explicit JSON null (e.g. a hand-edited "delay_ms": null) makes
-    int(None)/tuple(None-ish) raise TypeError instead."""
+    int(None)/tuple(None-ish) raise TypeError instead. AttributeError covers
+    valid JSON of the wrong shape (e.g. a list where a dict is expected)."""
     try:
         return load_rotation_from_file(path)
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
 
 
@@ -161,16 +165,26 @@ def load_all_rotations_and_check() -> tuple:
     rotation file a second time right after. Callers that need both at the
     same moment (see gui/app.py's startup sequence) should use this instead
     of calling load_all_rotations() and has_unparseable_rotations()
-    back-to-back."""
+    back-to-back.
+
+    Two files declaring the same rotation name also count as a failure:
+    only one can be kept, and the hidden one's templates must not look
+    unreferenced to the template sweep."""
     rotations = {}
+    paths = {}
     has_failures = False
     for path, folder in _iter_rotation_files():
         rotation = _try_load_rotation(path)
         if rotation is None:
             has_failures = True
             continue
+        if rotation.name in rotations:
+            log.warning(f"Duplicate rotation name '{rotation.name}' in {paths[rotation.name]} and {path}; "
+                        f"only the latter is loaded")
+            has_failures = True
         rotation.folder = folder
         rotations[rotation.name] = rotation
+        paths[rotation.name] = path
     return rotations, has_failures
 
 
@@ -180,6 +194,8 @@ def save_rotation(rotation: Rotation) -> None:
     tmp_path = path + ".tmp"
     with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(rotation.to_dict(), f, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp_path, path)
 
 
@@ -193,7 +209,14 @@ def delete_rotation(name: str, folder: str = "") -> None:
 _TRASH_PATH = os.path.join(config.TRASH_DIR, "last_deleted.json")
 
 
-def trash_rotation(name: str, folder: str) -> None:
+# Extra key in trash and bundle JSON naming which device's keys are in
+# hotkey/key (the rest in alt_*). Rotation.from_dict ignores it. Absent in
+# files written before it existed.
+KEYS_ORIENTED_KEY = "_keys_oriented"
+
+
+def trash_rotation(name: str, folder: str, rotation_data: Optional[dict] = None,
+                   keys_oriented: Optional[str] = None) -> None:
     """Moves name/folder's rotation file into a single-slot trash instead
     of deleting it outright -- a lightweight "undo my last delete" safety
     net for RotationListMixin._delete_rotation, since there's no undo
@@ -205,15 +228,23 @@ def trash_rotation(name: str, folder: str) -> None:
     the normal JSON shape -- see Rotation.folder's own docstring) is
     stashed under an extra "_trashed_from_folder" key that Rotation.from_dict
     simply ignores, so restore_last_trashed() can put it back exactly where
-    it came from."""
+    it came from. rotation_data, if given, is written instead of the file's
+    current contents; keys_oriented is recorded under KEYS_ORIENTED_KEY."""
     src_path = path_for(name, folder)
-    with open(src_path, "r", encoding="utf-8") as f:
-        data = json.load(f)
+    if rotation_data is not None:
+        data = dict(rotation_data)
+    else:
+        with open(src_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
     data["_trashed_from_folder"] = folder
+    if keys_oriented is not None:
+        data[KEYS_ORIENTED_KEY] = keys_oriented
     os.makedirs(config.TRASH_DIR, exist_ok=True)
     tmp_path = _TRASH_PATH + ".tmp"
     with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp_path, _TRASH_PATH)
     os.remove(src_path)
     _prune_empty_dirs(folder)
@@ -233,20 +264,33 @@ def peek_trashed_rotation() -> Optional[Rotation]:
         rotation = Rotation.from_dict(data)
         rotation.folder = data.get("_trashed_from_folder", "")
         return rotation
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
 
 
-def restore_last_trashed() -> Optional[Rotation]:
+def trashed_rotation_keys_oriented() -> Optional[str]:
+    """The trash slot's KEYS_ORIENTED_KEY, or None if absent/unreadable."""
+    try:
+        with open(_TRASH_PATH, "r", encoding="utf-8") as f:
+            value = json.load(f).get(KEYS_ORIENTED_KEY)
+    except (OSError, ValueError, AttributeError):
+        return None
+    return value if isinstance(value, str) else None
+
+
+def restore_last_trashed(prepare=None) -> Optional[Rotation]:
     """Moves whatever's in the trash slot back into ROTATIONS_DIR at its
     original folder, and clears the slot. None (no-op) if the slot is
     empty or its file fails to parse -- callers should check
     peek_trashed_rotation() first (and warn about a name/folder collision
     with something the user kept in the meantime) rather than assuming this
-    always succeeds."""
+    always succeeds. prepare(rotation), if given, runs before saving; if the
+    save raises, the trash slot is left as it was."""
     rotation = peek_trashed_rotation()
     if rotation is None:
         return None
+    if prepare is not None:
+        prepare(rotation)
     save_rotation(rotation)
     os.remove(_TRASH_PATH)
     return rotation
@@ -280,7 +324,7 @@ def move_rotation(rotation: Rotation, old_name: str, old_folder: str) -> None:
         delete_rotation(old_name, old_folder)
 
 
-def export_rotation_bundle(rotation: Rotation, dest_path: str) -> None:
+def export_rotation_bundle(rotation: Rotation, dest_path: str, keys_oriented: Optional[str] = None) -> None:
     """Writes `rotation` (as the exact same JSON shape as its own on-disk
     file) plus every image-match template it references into one zip file
     at dest_path -- for sharing a rotation with someone else without also
@@ -289,14 +333,17 @@ def export_rotation_bundle(rotation: Rotation, dest_path: str) -> None:
     a no-op for those). See import_rotation_bundle for the other half."""
     template_filenames = {c.template for c in iter_conditions(rotation.steps) if c.template}
     with zipfile.ZipFile(dest_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("rotation.json", json.dumps(rotation.to_dict(), indent=2))
+        data = rotation.to_dict()
+        if keys_oriented is not None:
+            data[KEYS_ORIENTED_KEY] = keys_oriented
+        zf.writestr("rotation.json", json.dumps(data, indent=2))
         for filename in template_filenames:
             path = templates.template_path(filename)
             if os.path.isfile(path):
                 zf.write(path, arcname=f"templates/{filename}")
 
 
-def import_rotation_bundle(src_path: str) -> Rotation:
+def import_rotation_bundle(src_path: str) -> "tuple[Rotation, Optional[str]]":
     """Reads a bundle written by export_rotation_bundle(): copies every
     template PNG it contains into the real templates/ directory under a
     FRESH random filename (never reusing the one it had in the zip -- see
@@ -310,10 +357,12 @@ def import_rotation_bundle(src_path: str) -> Rotation:
     Raises the same exceptions a corrupt rotation JSON file already would
     (BadZipFile/KeyError/ValueError/etc. from json.loads()/Rotation.from_dict())
     for a file that isn't actually one of these bundles -- callers should
-    catch broadly, same as any other "load something a user handed us" path."""
+    catch broadly, same as any other "load something a user handed us" path.
+    Returns (rotation, the bundle's KEYS_ORIENTED_KEY or None)."""
     with zipfile.ZipFile(src_path, "r") as zf:
         data = json.loads(zf.read("rotation.json").decode("utf-8"))
         rotation = Rotation.from_dict(data)
+        keys_oriented = data.get(KEYS_ORIENTED_KEY) if isinstance(data, dict) else None
         rename_map = {}
         for name in zf.namelist():
             if name.startswith("templates/") and not name.endswith("/"):
@@ -322,7 +371,7 @@ def import_rotation_bundle(src_path: str) -> Rotation:
     for condition in iter_conditions(rotation.steps):
         if condition.template in rename_map:
             condition.template = rename_map[condition.template]
-    return rotation
+    return rotation, (keys_oriented if isinstance(keys_oriented, str) else None)
 
 
 def has_unparseable_rotations() -> bool:
@@ -331,8 +380,9 @@ def has_unparseable_rotations() -> bool:
     calibration image that a merely-temporarily-broken (not genuinely gone)
     rotation still references -- a broken file's own template references
     never make it into the "still referenced" set the sweep uses, since
-    list_rotations()/load_all_rotations() silently skip it."""
-    return any(_try_load_rotation(path) is None for path, _folder in _iter_rotation_files())
+    list_rotations()/load_all_rotations() silently skip it. Duplicate
+    rotation names count too (see load_all_rotations_and_check)."""
+    return load_all_rotations_and_check()[1]
 
 
 def _prune_empty_dirs(folder: str) -> None:

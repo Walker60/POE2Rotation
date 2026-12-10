@@ -120,19 +120,25 @@ class CalibrationMixin:
                 lambda: self._open_region_capture_overlay(on_use, default_confidence)))
         self._await_grab_hotkey_or_capture_now(capture_fn)
 
-    def _open_overlay_or_restore(self, open_fn):
+    def _open_overlay_or_restore(self, open_fn, on_failure=None):
         """Runs one of the _open_*_overlay methods below, which take a
         full-screen screenshot and build the overlay while the main window is
         withdrawn. If either step raises (an X11/XWayland grab error, a size
         mismatch), bring the main window back and say why -- otherwise it
         stays hidden with no overlay, and on the windowed build the only way
-        out is killing the process."""
+        out is killing the process. on_failure, if given, runs after the
+        error is shown (e.g. to re-show a preview that is still pending)."""
         try:
             open_fn()
         except Exception as e:
             log.exception("calibration overlay failed to open")
-            self.deiconify()
-            messagebox.showerror("Calibration failed", f"Could not capture the screen:\n{e}")
+            try:
+                self.deiconify()
+                messagebox.showerror("Calibration failed", f"Could not capture the screen:\n{e}")
+            except tk.TclError:
+                log.exception("calibration overlay: could not restore the main window")
+            if on_failure is not None:
+                on_failure()
 
     def _open_region_capture_overlay(self, on_use, default_confidence=_DEFAULT_CONFIDENCE):
         bounds, captured_image = self._capture_full_screen_for_overlay()
@@ -239,7 +245,8 @@ class CalibrationMixin:
             try:
                 confidence = float(confidence_var.get())
             except ValueError:
-                messagebox.showerror("Invalid confidence", "Confidence must be a decimal (e.g. 0.9).")
+                messagebox.showerror("Invalid confidence", "Confidence must be a decimal (e.g. 0.9).",
+                                     parent=preview)
                 return
             if area_var.get():
                 # NOT deleting the template file -- it's confirmed, it just still
@@ -260,6 +267,7 @@ class CalibrationMixin:
             preview.destroy()
 
         self._build_use_retry_cancel_buttons(preview, use_this, retry, cancel)
+        preview.protocol("WM_DELETE_WINDOW", cancel)  # window X must also delete the template
 
     def _start_search_area_capture(self, filename, region, confidence, on_use):
         """Second calibration pass, run only when the "search a larger area"
@@ -279,11 +287,16 @@ class CalibrationMixin:
             "at least as large as the icon you just captured.\n\n"
             "Press Escape to cancel and return to the previous confirmation.")
 
+        def back_to_preview():
+            # Same path as Escape in the overlay: the icon stays confirmed.
+            self._on_search_area_captured(None, filename, region, confidence, on_use)
+
         def capture_fn():
             self.withdraw()
             self.after(_HIDE_WINDOW_DELAY_MS, lambda: self._open_overlay_or_restore(
-                lambda: self._open_search_area_overlay(filename, region, confidence, on_use)))
-        self._await_grab_hotkey_or_capture_now(capture_fn)
+                lambda: self._open_search_area_overlay(filename, region, confidence, on_use),
+                on_failure=back_to_preview))
+        self._await_grab_hotkey_or_capture_now(capture_fn, on_cancel=back_to_preview)
 
     def _open_search_area_overlay(self, filename, region, confidence, on_use):
         bounds, captured_image = self._capture_full_screen_for_overlay()
@@ -308,6 +321,15 @@ class CalibrationMixin:
                 inline_error=f"Search area ({search_region[2]}x{search_region[3]}) must be at least "
                              f"as large as the icon ({region[2]}x{region[3]}) in both dimensions -- "
                              f"try again.")
+            return
+        if not (search_region[0] <= region[0] and search_region[1] <= region[1]
+                and search_region[0] + search_region[2] >= region[0] + region[2]
+                and search_region[1] + search_region[3] >= region[1] + region[3]):
+            self._show_image_match_preview(
+                filename, region, on_use, confidence,
+                inline_error=f"Search area ({search_region[2]}x{search_region[3]} at "
+                             f"({search_region[0]}, {search_region[1]})) must fully contain the icon "
+                             f"({region[2]}x{region[3]} at ({region[0]}, {region[1]})) -- try again.")
             return
         on_use(filename, region, confidence, "area", search_region)
 
@@ -363,7 +385,8 @@ class CalibrationMixin:
             try:
                 confidence = float(confidence_var.get())
             except ValueError:
-                messagebox.showerror("Invalid confidence", "Confidence must be a decimal (e.g. 0.9).")
+                messagebox.showerror("Invalid confidence", "Confidence must be a decimal (e.g. 0.9).",
+                                     parent=preview)
                 return
             preview.destroy()
             on_use(point, color, confidence)
@@ -373,6 +396,7 @@ class CalibrationMixin:
             self._start_pixel_capture(on_use, default_confidence)
 
         self._build_use_retry_cancel_buttons(preview, use_this, retry, preview.destroy, pady=0)
+        preview.protocol("WM_DELETE_WINDOW", preview.destroy)
 
     def _show_test_match_result(self, condition):
         """Live "does this match right now" check for `condition`'s Test
@@ -437,19 +461,20 @@ class CalibrationMixin:
     # (Settings), _await_grab_hotkey_or_capture_now falls straight through to
     # capture_fn(), i.e. today's immediate-capture-on-click behavior.
 
-    def _await_grab_hotkey_or_capture_now(self, capture_fn):
+    def _await_grab_hotkey_or_capture_now(self, capture_fn, on_cancel=None):
         """Runs `capture_fn` (the withdraw-then-screenshot tail of
         _start_image_capture/_start_pixel_capture/_start_search_area_capture)
         right away if no Screen Grab Hotkey is configured, or defers it to
         _on_screen_grab_hotkey_pressed via a "Waiting for Screen Grab"
-        dialog if one is."""
+        dialog if one is. on_cancel, if given, runs when that dialog is
+        cancelled."""
         hotkey = self.hotkey_manager.screen_grab_hotkey
         if not hotkey:
             capture_fn()
             return
-        self._show_grab_waiting_dialog(hotkey, capture_fn)
+        self._show_grab_waiting_dialog(hotkey, capture_fn, on_cancel)
 
-    def _show_grab_waiting_dialog(self, hotkey: str, capture_fn):
+    def _show_grab_waiting_dialog(self, hotkey: str, capture_fn, on_cancel=None):
         """A small dialog that just says what to press and how to back out
         -- deliberately NOT withdrawing the main window (unlike capture_fn
         itself): the whole point is the user is free to leave poe2bot
@@ -459,6 +484,7 @@ class CalibrationMixin:
         other poe2bot windows without blocking alt-tabbing to a different
         application entirely -- grab_set() is local to this Tk app."""
         self._pending_grab_capture_fn = capture_fn
+        self._pending_grab_cancel_fn = on_cancel
         dialog = tk.Toplevel(self)
         dialog.title(f"{theme.APP_TITLE} — Waiting for Screen Grab")
         dialog.transient(self)
@@ -484,6 +510,7 @@ class CalibrationMixin:
             # `hotkey` was truthy -- but stay safe rather than leave the user staring
             # at a dialog that can never fire.
             self._pending_grab_capture_fn = None
+            self._pending_grab_cancel_fn = None
             self._grab_waiting_dialog = None
             dialog.destroy()
             capture_fn()
@@ -491,10 +518,14 @@ class CalibrationMixin:
     def _cancel_grab_wait(self):
         self.hotkey_manager.disarm_screen_grab()
         self._pending_grab_capture_fn = None
+        on_cancel = getattr(self, "_pending_grab_cancel_fn", None)
+        self._pending_grab_cancel_fn = None
         dialog = self._grab_waiting_dialog
         self._grab_waiting_dialog = None
         if dialog is not None and dialog.winfo_exists():
             dialog.destroy()
+        if on_cancel is not None:
+            on_cancel()
 
     def _on_screen_grab_hotkey_pressed(self, _payload):
         """The configured Screen Grab Hotkey was physically pressed while a
@@ -509,6 +540,7 @@ class CalibrationMixin:
         self.hotkey_manager.disarm_screen_grab()
         capture_fn = self._pending_grab_capture_fn
         self._pending_grab_capture_fn = None
+        self._pending_grab_cancel_fn = None
         dialog = self._grab_waiting_dialog
         self._grab_waiting_dialog = None
         if capture_fn is not None:
@@ -530,7 +562,10 @@ class CalibrationMixin:
             self.settings_window.refresh_screen_grab_label()
 
     def _on_bind_screen_grab_hotkey_clicked(self):
+        if self._screen_grab_capture_busy:
+            return
         self._maybe_show_no_gamepad_hint()
+        self._screen_grab_capture_busy = True
         self._set_screen_grab_settings_buttons_enabled(False)
         threading.Thread(target=self._capture_screen_grab_hotkey_worker, daemon=True).start()
 
@@ -539,17 +574,28 @@ class CalibrationMixin:
         self.status_queue.put(("__screen_grab_bind_captured__", key))
 
     def _on_screen_grab_hotkey_bind_captured(self, key: str):
+        self._screen_grab_capture_busy = False
+        self._set_screen_grab_settings_buttons_enabled(True)
+        # See App._app_hotkey_conflict_refused -- panic key refused, others warned.
+        if self._app_hotkey_conflict_refused(key, "Screen Grab Hotkey", {
+                "the Start/Stop Hotkey": self.bot_toggle_hotkey}):
+            return
         self.screen_grab_hotkey = key
         self.hotkey_manager.set_screen_grab_hotkey(key)
         self._persist_app_state()
-        self._set_screen_grab_settings_buttons_enabled(True)
         self._refresh_screen_grab_settings_label()
 
     def _on_map_screen_grab_hotkey_clicked(self):
+        if self._screen_grab_capture_busy:
+            return
+        self._screen_grab_capture_busy = True
         self._set_screen_grab_settings_buttons_enabled(False)
+
+        def on_close():
+            self._screen_grab_capture_busy = False
+            self._set_screen_grab_settings_buttons_enabled(True)
         ControllerMapWindow(
-            self, self.controller_type, self._on_screen_grab_hotkey_bind_captured,
-            on_close=lambda: self._set_screen_grab_settings_buttons_enabled(True))
+            self, self.controller_type, self._on_screen_grab_hotkey_bind_captured, on_close=on_close)
 
     def _on_unbind_screen_grab_hotkey_clicked(self):
         self.screen_grab_hotkey = None

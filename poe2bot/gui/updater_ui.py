@@ -104,10 +104,9 @@ class UpdaterMixin:
         # be nothing left to have destroyed anyway; left undestroyed
         # specifically so a (very unlikely) exec failure still has a live
         # window to report the error in, rather than the app just vanishing.
-        # Flushing first matters: on Linux the install dir already IS the new
-        # build, so a pending autosave would otherwise just be lost; on Windows
-        # restart_into_new_version() re-copies user data from the old install,
-        # so it has to be on disk before that happens.
+        # Flushing first matters: on both platforms restart_into_new_version()
+        # re-copies user data from the old install into the new build, so it
+        # has to be on disk before that happens.
         self._flush_pending_autosave()
         self.rotation_manager.stop_all()
         self.rotation_manager.join_all()

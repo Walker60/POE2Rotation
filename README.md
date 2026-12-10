@@ -140,7 +140,8 @@ git tag v1.1.0
 git push origin v1.1.0
 ```
 
-(or use **Draft a new release** on GitHub, which creates the tag). The **Release**
+Don't publish from **Draft a new release** on GitHub instead: that release goes live
+with no files attached until the builds finish. The **Release**
 workflow ([`.github/workflows/release.yml`](.github/workflows/release.yml)) builds the
 Windows and Steam Deck bundles, stamps them with the tag's version, and publishes one
 release holding both, each with a `.sha256` checksum file, and auto-generated notes.

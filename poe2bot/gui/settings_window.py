@@ -189,6 +189,8 @@ class SettingsWindow(tk.Toplevel):
                   text="Starts/stops the bot's own hotkey listening, same as the Start/Stop Bot "
                        "button -- and unlike every other hotkey, keeps working even while the bot "
                        "is stopped.").pack(anchor="w", pady=(4, 0))
+        # A capture started before this window was last closed may still be waiting.
+        self.set_bot_toggle_buttons_enabled(not self._master._bot_toggle_capture_busy)
 
     def set_bot_toggle_buttons_enabled(self, enabled: bool):
         """Called from App while a physical-press/controller-button capture
@@ -231,6 +233,7 @@ class SettingsWindow(tk.Toplevel):
                   text="Used when adding or recalibrating an Image or Pixel condition -- arms a "
                        "screen grab you can trigger from anywhere, instead of capturing immediately "
                        "when you click Add.").pack(anchor="w", pady=(4, 0))
+        self.set_screen_grab_buttons_enabled(not self._master._screen_grab_capture_busy)
 
     def set_screen_grab_buttons_enabled(self, enabled: bool):
         """Called from CalibrationMixin while a physical-press/controller-

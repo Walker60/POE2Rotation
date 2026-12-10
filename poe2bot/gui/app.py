@@ -142,6 +142,13 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         self.pending_cancel_key = None        # cancel key chosen in this edit session (may be unchanged)
         self.pending_reset_key = None         # reset key chosen in this edit session (may be unchanged)
         self.pending_pause_key = None         # pause key chosen in this edit session (may be unchanged)
+        # The other device's (hotkey, cancel, reset, pause) for a form not yet backed by a
+        # saved rotation -- see AutosaveMixin._build_rotation_from_form.
+        self.pending_alt_keys = (None, None, None, None)
+        # A Settings Bind... capture thread is in flight -- SettingsWindow builds those
+        # buttons disabled while set, so reopening it can't start a second capture.
+        self._bot_toggle_capture_busy = False
+        self._screen_grab_capture_busy = False
         # Snapshot of the form's core fields as of the last _on_select_step -- lets
         # Add Step/Add Sleep tell whether the user has touched them since selecting
         # (see _discard_selected_step_edits).
@@ -150,9 +157,9 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
                                                # tracked field -- see AutosaveMixin._autosave_suppressed
         self._autosave_after_id = None        # pending debounced _autosave() call, or None --
                                                # see AutosaveMixin._schedule_autosave
-        self._steps_tree_render_order = []    # editing_steps order as of the last _refresh_steps_tree,
-                                               # so a manual row collapse/expand can be re-attached to the
-                                               # right Step object (by identity) even after a reorder
+        self._steps_tree_row_objs = {}        # steps-tree iid -> the Step/group object rendered there by the
+                                               # last _refresh_steps_tree, so a manual row collapse/expand can be
+                                               # re-attached to the right object (by identity) even after a reorder
         self._step_clipboard = []             # list[Step], set by Copy -- lives on the App, so it
                                                # survives switching rotations (enables cross-rotation paste)
         self._condition_clipboard = []        # list[Condition], set by Copy Conditions -- same
@@ -192,6 +199,7 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
                                        # the most recent screenshot, or None -- see CalibrationMixin._calib_size_kwargs
         self._grab_waiting_dialog = None      # the "Waiting for Screen Grab" Toplevel, or None -- see CalibrationMixin
         self._pending_grab_capture_fn = None  # the capture to run once the screen grab hotkey fires, or None
+        self._pending_grab_cancel_fn = None  # run if the screen grab wait is cancelled, or None
 
         self._build_widgets()
         has_unparseable = self._load_rotations_from_disk()
@@ -319,6 +327,18 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         self._persist_app_state()
         self._refresh_rotation_tree()
 
+    @staticmethod
+    def _swap_device_keys(rotation: Rotation):
+        """Swaps every keyboard<->controller field pair of `rotation` in
+        place (hotkey/cancel/reset/pause and every step's key). Its own
+        inverse."""
+        rotation.hotkey, rotation.alt_hotkey = rotation.alt_hotkey, rotation.hotkey
+        rotation.cancel_key, rotation.alt_cancel_key = rotation.alt_cancel_key, rotation.cancel_key
+        rotation.reset_key, rotation.alt_reset_key = rotation.alt_reset_key, rotation.reset_key
+        rotation.pause_key, rotation.alt_pause_key = rotation.alt_pause_key, rotation.pause_key
+        for step in iter_steps(rotation.steps):
+            step.key, step.alt_key = step.alt_key, step.key
+
     def _on_active_device_changed(self):
         new_device = self.active_device_var.get()
         if new_device == self.active_device:
@@ -326,40 +346,54 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         # Save any pending edit BEFORE swapping: flushed afterward (by the
         # _load_rotation_into_form below), it would combine the form's pre-swap
         # hotkey/steps with the already-swapped alt_* fields -- hotkey ==
-        # alt_hotkey, and the other device's keys lost.
-        self._flush_pending_autosave()
-        self.active_device = new_device
+        # alt_hotkey, and the other device's keys lost. An unsaveable edit is
+        # confirmed first, same as leaving the rotation.
+        if not self._confirm_leave_unsaveable_rotation():
+            self.active_device_var.set(self.active_device)
+            return
         # Avoid swapping a step's key (or a rotation's hotkey) out from under
         # a RotationRunner mid-fire -- the object mutated below is the exact
-        # same one a running thread reads.
+        # same one a running thread reads -- so wait for them to finish too.
         self.rotation_manager.stop_all()
+        self.rotation_manager.join_all()
+        swapped = []
         for rotation in self.rotations.values():
-            rotation.hotkey, rotation.alt_hotkey = rotation.alt_hotkey, rotation.hotkey
-            rotation.cancel_key, rotation.alt_cancel_key = rotation.alt_cancel_key, rotation.cancel_key
-            rotation.reset_key, rotation.alt_reset_key = rotation.alt_reset_key, rotation.reset_key
-            rotation.pause_key, rotation.alt_pause_key = rotation.alt_pause_key, rotation.pause_key
-            for step in iter_steps(rotation.steps):
-                step.key, step.alt_key = step.alt_key, step.key
+            self._swap_device_keys(rotation)
             try:
                 storage.save_rotation(rotation)
             except OSError as e:
-                # A partial swap here can't be rolled back cleanly -- some rotations'
-                # files may already be written with the new device's keys -- so this
-                # surfaces the failure immediately and stops touching further
-                # rotations, rather than silently continuing to swap ones that won't
-                # get saved either.
+                # Roll back: un-swap everything (this one's file was never
+                # replaced -- save_rotation writes a temp file first) and stay
+                # on the old device.
+                self._swap_device_keys(rotation)
+                not_restored = []
+                for done in swapped:
+                    self._swap_device_keys(done)
+                    try:
+                        storage.save_rotation(done)
+                    except OSError:
+                        not_restored.append(done.name)
+                self.active_device_var.set(self.active_device)
+                extra = (f"\n\nThese could not be written back and still have their keys swapped on "
+                         f"disk: {', '.join(not_restored)}." if not_restored else "")
                 messagebox.showerror(
                     "Active Device switch failed",
                     f"Could not save '{rotation.name}' after swapping its keys: {e}\n\n"
-                    "Some rotations may now have their Keyboard/Controller keys swapped "
-                    "in memory but not saved to disk -- check the affected rotation(s) "
-                    "before continuing.")
-                break
-            if self._rotation_hotkeys_should_be_live(rotation):
-                self._clear_rotation_hotkeys(rotation.name)
-                self._bind_rotation_hotkeys(rotation)
+                    f"Nothing was changed; still using {self.active_device.capitalize()}.{extra}")
+                return
+            swapped.append(rotation)
+        self.active_device = new_device
+        # Release everything first, then bind, so one rotation's new key can't
+        # collide with another's not-yet-swapped old one.
+        live = [r for r in self.rotations.values() if self._rotation_hotkeys_should_be_live(r)]
+        for rotation in live:
+            self._clear_rotation_hotkeys(rotation.name)
+        for rotation in live:
+            self._bind_rotation_hotkeys(rotation)
         if self.editing_original_name in self.rotations:
             self._load_rotation_into_form(self.rotations[self.editing_original_name])
+        else:
+            self._swap_unsaved_form_device_keys()
         self._persist_app_state()
         self._refresh_rotation_tree()
         # Same hot-plug-timing reasoning as __init__'s own warm_up() call (see
@@ -373,6 +407,26 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         # live here so switching device mid-session (game already running) takes
         # effect immediately, the same as the startup call in __init__.
         controller.set_passthrough_enabled(self.active_device == "controller")
+
+    def _swap_unsaved_form_device_keys(self):
+        """The Active Device swap for a form with no saved rotation behind it
+        (new/copied/imported, not yet saved): swaps editing_steps' keys and
+        pending_* with pending_alt_keys, then reshows them."""
+        for step in iter_steps(self.editing_steps):
+            step.key, step.alt_key = step.alt_key, step.key
+        current = (self.pending_hotkey, self.pending_cancel_key, self.pending_reset_key, self.pending_pause_key)
+        (self.pending_hotkey, self.pending_cancel_key,
+         self.pending_reset_key, self.pending_pause_key) = self.pending_alt_keys
+        self.pending_alt_keys = current
+        with self._autosave_suppressed():
+            self.hotkey_label_var.set(display_name(self.pending_hotkey))
+            self.cancel_key_label_var.set(display_name(self.pending_cancel_key))
+            self.reset_key_label_var.set(display_name(self.pending_reset_key))
+            self.pause_key_label_var.set(display_name(self.pending_pause_key))
+            # The step form shows the old device's key -- reload it from the tree.
+            self.tree.selection_remove(*self.tree.selection())
+            self._reset_step_core_fields()
+            self._refresh_steps_tree()
 
     def _on_require_game_focus_changed(self):
         """Live -- config.REQUIRE_GAME_FOCUS is read fresh by
@@ -1005,6 +1059,8 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         # spring back to its default state on every apply, even one with no
         # actual field changes.
         replace_step_fields(existing, step)
+        # Applied -- the form now matches the step, so Add Step won't treat it as a fresh edit.
+        self._selected_step_core_snapshot = self._core_step_form_snapshot()
         self._update_step_row((group_path, step_idx))
         return True
 
@@ -1043,6 +1099,9 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
             self.settings_window.refresh_bot_toggle_label()
 
     def _on_bind_bot_toggle_hotkey_clicked(self):
+        if self._bot_toggle_capture_busy:
+            return
+        self._bot_toggle_capture_busy = True
         self._set_bot_toggle_settings_buttons_enabled(False)
         threading.Thread(target=self._capture_bot_toggle_hotkey_worker, daemon=True).start()
 
@@ -1051,17 +1110,50 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         self.status_queue.put(("__bot_toggle_bind_captured__", key))
 
     def _on_bot_toggle_hotkey_bind_captured(self, key: str):
+        self._bot_toggle_capture_busy = False
+        self._set_bot_toggle_settings_buttons_enabled(True)
+        if self._app_hotkey_conflict_refused(key, "Start/Stop Hotkey", {
+                "the Screen Grab Hotkey": self.screen_grab_hotkey}):
+            return
         self.bot_toggle_hotkey = key
         self.hotkey_manager.set_bot_toggle_hotkey(key)
         self._persist_app_state()
-        self._set_bot_toggle_settings_buttons_enabled(True)
         self._refresh_bot_toggle_settings_label()
 
+    def _app_hotkey_conflict_refused(self, key: str, what: str, others: dict) -> bool:
+        """Checks a newly captured app-wide hotkey (`what`) against the panic
+        key (refused -- True), every other app-wide hotkey in `others`
+        (label -> key) and live rotation trigger hotkeys (warned, like
+        _on_advanced_settings_changed does)."""
+        parent = self.settings_window if self.settings_window is not None and \
+            self.settings_window.winfo_exists() else None
+        if key and key == self.hotkey_manager.panic_key:
+            messagebox.showerror(
+                f"{what} not changed", f"'{display_name(key)}' is reserved as the panic/stop-all key.",
+                parent=parent)
+            return True
+        clashes = [label for label, other in others.items() if other and other == key]
+        rotations = self.hotkey_manager.bound_to(key) if key else []
+        if rotations:
+            clashes.append(f"the trigger hotkey for {', '.join(rotations)}")
+        if clashes:
+            messagebox.showwarning(
+                f"{what} already in use",
+                f"'{display_name(key)}' is also {' and '.join(clashes)} -- pressing it will do both. "
+                "Bind a different key if that's not what you want.", parent=parent)
+        return False
+
     def _on_map_bot_toggle_hotkey_clicked(self):
+        if self._bot_toggle_capture_busy:
+            return
+        self._bot_toggle_capture_busy = True
         self._set_bot_toggle_settings_buttons_enabled(False)
+
+        def on_close():
+            self._bot_toggle_capture_busy = False
+            self._set_bot_toggle_settings_buttons_enabled(True)
         ControllerMapWindow(
-            self, self.controller_type, self._on_bot_toggle_hotkey_bind_captured,
-            on_close=lambda: self._set_bot_toggle_settings_buttons_enabled(True))
+            self, self.controller_type, self._on_bot_toggle_hotkey_bind_captured, on_close=on_close)
 
     def _on_unbind_bot_toggle_hotkey_clicked(self):
         self.bot_toggle_hotkey = None
@@ -1245,7 +1337,7 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         self.rotation_manager.join_all()  # let any mid-hold runner release its key before exit
         keyboard.unhook_all()
         controller.release_all()
-        # Windows only: an update downloaded this session whose "Restart now?"
+        # An update downloaded this session whose "Restart now?"
         # was declined gets swapped in once this process has exited.
         updater.apply_staged_update_on_exit()
         self.destroy()

@@ -119,8 +119,11 @@ def colors():
 
 def _derived_font(root, size_delta=0, weight=None):
     base = tkfont.nametofont("TkDefaultFont", root=root)
+    base_size = base.cget("size")
+    # Negative sizes are pixels (common on Linux): grow away from zero there too.
+    size = base_size + size_delta if base_size > 0 else base_size - size_delta
     return tkfont.Font(
-        root=root, family=base.cget("family"), size=base.cget("size") + size_delta,
+        root=root, family=base.cget("family"), size=size,
         weight=weight or base.cget("weight"))
 
 

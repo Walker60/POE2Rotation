@@ -42,9 +42,16 @@ def _center_over_parent(dialog, parent):
 
 def _run_modal(dialog, parent):
     _center_over_parent(dialog, parent)
+    previous_grab = dialog.grab_current()  # e.g. a calling preview dialog's own modal grab
     dialog.grab_set()
     dialog.focus_force()
     dialog.wait_window(dialog)
+    if previous_grab is not None and previous_grab.winfo_exists():
+        try:
+            previous_grab.grab_set()
+            previous_grab.focus_force()
+        except tk.TclError:
+            pass
 
 
 def _build_prompt_label(dialog, text, pady_bottom=8, anchor=None):

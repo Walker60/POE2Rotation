@@ -107,7 +107,8 @@ _bot_wants = {}                       # name -> True, only present while a runni
                                        # currently wants that button/trigger pressed
 _passthrough_enabled = False
 _passthrough_thread = None
-_passthrough_stop = threading.Event()
+_passthrough_stop = None              # the running passthrough thread's own Event (fresh per thread)
+_PASSTHROUGH_RETRY_S = 3.0            # loop's retry interval while the pad can't be created
 _PASSTHROUGH_POLL_S = 0.015           # matches controller_input.POLL_INTERVAL_S -- no point
                                        # polling faster than the real controller's own source data changes
 
@@ -406,24 +407,33 @@ def set_passthrough_enabled(enabled: bool):
     toggle/rotation's own device switch. Starts (or stops) a dedicated
     background thread; safe to call repeatedly with the same value (a
     no-op past the first time)."""
-    global _passthrough_enabled, _passthrough_thread
+    global _passthrough_enabled, _passthrough_thread, _passthrough_stop
     with _pad_lock:
         if enabled == _passthrough_enabled:
             return
         _passthrough_enabled = enabled
         if enabled:
-            _passthrough_stop.clear()
+            # A fresh Event per thread: re-clearing a shared one would revive
+            # a just-stopped thread that hasn't exited yet.
+            _passthrough_stop = threading.Event()
             _passthrough_thread = threading.Thread(
-                target=_passthrough_loop, name="controller-passthrough", daemon=True)
+                target=_passthrough_loop, args=(_passthrough_stop,),
+                name="controller-passthrough", daemon=True)
             _passthrough_thread.start()
         else:
             _passthrough_stop.set()
+            _passthrough_stop = None
             _passthrough_thread = None
+            # Drop the last mirrored real-controller state, keeping only what
+            # the bot itself is holding.
+            if _pad is not None:
+                _write_bot_state_locked()
 
 
-def _passthrough_loop():
-    while not _passthrough_stop.wait(timeout=_PASSTHROUGH_POLL_S):
-        _flush_combined_state()
+def _passthrough_loop(stop: threading.Event):
+    interval = _PASSTHROUGH_POLL_S
+    while not stop.wait(timeout=interval):
+        interval = _PASSTHROUGH_POLL_S if _flush_combined_state() else _PASSTHROUGH_RETRY_S
 
 
 def _flush_combined_state():
@@ -434,15 +444,15 @@ def _flush_combined_state():
     (so the bot's own timing never waits on the loop's own poll interval).
     Silently skipped if the pad isn't available yet (e.g. ViGEmBus not
     installed) -- matches warm_up()'s own best-effort philosophy; the very
-    next tick (or press()) retries."""
+    next tick (or press()) retries. Returns False only in that case."""
     try:
         pad = _get_pad()
     except ControllerUnavailable:
-        return
+        return False
     snapshot = controller_input.get_controller_reader().snapshot()
     with _pad_lock:
         if not _passthrough_enabled:
-            return  # disabled in the gap between this call being scheduled and acquiring the lock
+            return True  # disabled in the gap between this call being scheduled and acquiring the lock
         for name in _DIGITAL_BUTTONS:
             pressed = _bot_wants.get(name, False) or snapshot.buttons.get(name, False)
             (pad.press_button if pressed else pad.release_button)(
@@ -455,6 +465,21 @@ def _flush_combined_state():
         pad.left_joystick_float(x_value_float=lx, y_value_float=ly)
         pad.right_joystick_float(x_value_float=rx, y_value_float=ry)
         pad.update()
+    return True
+
+
+def _write_bot_state_locked():
+    """Writes only the bot's own wishes (_bot_wants) to the pad -- every
+    other button/trigger released, sticks centered -- and flushes. Caller
+    must hold _pad_lock and have checked _pad isn't None."""
+    for name in _DIGITAL_BUTTONS:
+        (_pad.press_button if _bot_wants.get(name, False) else _pad.release_button)(
+            button=getattr(_vg.XUSB_BUTTON, _DIGITAL_BUTTONS[name]))
+    _pad.left_trigger(value=255 if _bot_wants.get("lt", False) else 0)
+    _pad.right_trigger(value=255 if _bot_wants.get("rt", False) else 0)
+    _pad.left_joystick_float(x_value_float=0.0, y_value_float=0.0)
+    _pad.right_joystick_float(x_value_float=0.0, y_value_float=0.0)
+    _pad.update()
 
 
 def release_all():
@@ -470,10 +495,4 @@ def release_all():
     set_passthrough_enabled(False)
     with _pad_lock:
         _bot_wants.clear()
-        for name in _DIGITAL_BUTTONS:
-            _pad.release_button(button=getattr(_vg.XUSB_BUTTON, _DIGITAL_BUTTONS[name]))
-        _pad.left_trigger(value=0)
-        _pad.right_trigger(value=0)
-        _pad.left_joystick_float(x_value_float=0.0, y_value_float=0.0)
-        _pad.right_joystick_float(x_value_float=0.0, y_value_float=0.0)
-        _pad.update()
+        _write_bot_state_locked()

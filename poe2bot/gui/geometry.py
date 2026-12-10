@@ -16,6 +16,15 @@ class _MonitorInfo(ctypes.Structure):
 
 
 def monitor_work_area(hwnd):
+    """(width, height) of monitor_work_rect(hwnd), or None -- see there."""
+    rect = monitor_work_rect(hwnd)
+    if rect is None:
+        return None
+    left, top, right, bottom = rect
+    return right - left, bottom - top
+
+
+def monitor_work_rect(hwnd):
     """The usable desktop area, in pixels, of whichever monitor `hwnd` is
     currently on -- excludes the taskbar, unlike winfo_screenwidth()/
     winfo_screenheight(), which report that monitor's full native
@@ -41,7 +50,7 @@ def monitor_work_area(hwnd):
         if not user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
             return None
         work = info.rcWork
-        return work.right - work.left, work.bottom - work.top
+        return work.left, work.top, work.right, work.bottom
     except (OSError, AttributeError, ValueError, TypeError, ctypes.ArgumentError):
         return None
 
@@ -78,6 +87,10 @@ def virtual_screen_bounds():
         return None
 
 
+_FALLBACK_FRAME_TOP = 40     # title bar + top border, before the window is first mapped
+_FALLBACK_FRAME_BORDER = 8   # left/right/bottom border, likewise
+
+
 def size_window_to_contents(window, *, min_width: int = 0, min_height: int = 0) -> None:
     """Open `window` large enough to show its current contents without the
     user having to resize on every launch, clamped to its monitor's usable
@@ -89,8 +102,29 @@ def size_window_to_contents(window, *, min_width: int = 0, min_height: int = 0) 
     Deliberately not paired with minsize()/maxsize(), so the window stays
     freely click-and-drag resizable (larger or smaller) afterward."""
     window.update_idletasks()
-    work_area = monitor_work_area(window.winfo_id())
-    screen_width, screen_height = work_area or (window.winfo_screenwidth(), window.winfo_screenheight())
-    width = min(max(window.winfo_reqwidth(), min_width), screen_width)
-    height = min(max(window.winfo_reqheight(), min_height), screen_height)
-    window.geometry(f"{width}x{height}")
+    work_rect = monitor_work_rect(window.winfo_id())
+    work_left, work_top, work_right, work_bottom = work_rect or (
+        0, 0, window.winfo_screenwidth(), window.winfo_screenheight())
+    # wm geometry sizes the client area only; leave room for the title bar/borders.
+    mapped = window.winfo_ismapped()
+    if mapped:
+        border = max(0, window.winfo_rootx() - window.winfo_x())
+        frame_top = max(0, window.winfo_rooty() - window.winfo_y())
+    else:
+        border, frame_top = _FALLBACK_FRAME_BORDER, _FALLBACK_FRAME_TOP
+    max_width = max(1, work_right - work_left - 2 * border)
+    max_height = max(1, work_bottom - work_top - frame_top - border)
+    width = min(max(window.winfo_reqwidth(), min_width), max_width)
+    height = min(max(window.winfo_reqheight(), min_height), max_height)
+    outer_width, outer_height = width + 2 * border, height + frame_top + border
+    if mapped:
+        x, y = window.winfo_x(), window.winfo_y()
+    elif width == max_width or height == max_height:
+        x, y = work_left + (work_right - work_left - outer_width) // 2, work_top
+    else:
+        window.geometry(f"{width}x{height}")
+        return
+    # Keep the whole frame inside the work area (geometry's +x+y is the frame's corner).
+    x = max(work_left, min(x, work_right - outer_width))
+    y = max(work_top, min(y, work_bottom - outer_height))
+    window.geometry(f"{width}x{height}+{x}+{y}")

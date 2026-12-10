@@ -109,11 +109,12 @@ class AutosaveMixin:
         widget with an inline error, but nothing invalid ever reaches disk.
         Returns whether the save actually succeeded -- most callers ignore
         it, but a few (e.g. App._on_test_run_clicked) need to know before
-        acting on the just-saved rotation."""
+        acting on the just-saved rotation. False too if a step/condition
+        field didn't apply (its inline error says why)."""
         self._discard_pending_autosave()
-        self._apply_pending_step_edits()
-        self._apply_pending_gate_edits()
-        return self._persist_rotation_to_disk()
+        step_ok = self._apply_pending_step_edits()
+        gate_ok = self._apply_pending_gate_edits()
+        return self._persist_rotation_to_disk() and step_ok and gate_ok
 
     def _persist_rotation_to_disk(self) -> bool:
         """Validates the rotation currently on screen and writes it to disk
@@ -206,7 +207,15 @@ class AutosaveMixin:
         aren't valid whole numbers. `old_rotation`'s alt_* fields are
         preserved -- they have no editing UI of their own, only ever
         touched by the Active Device toggle, and would otherwise be
-        silently reset to None by this fresh Rotation(...) call."""
+        silently reset to None by this fresh Rotation(...) call. With no
+        saved rotation yet (new/copied/imported), they come from
+        self.pending_alt_keys instead."""
+        if old_rotation is not None:
+            alt_hotkey, alt_cancel_key, alt_reset_key, alt_pause_key = (
+                old_rotation.alt_hotkey, old_rotation.alt_cancel_key,
+                old_rotation.alt_reset_key, old_rotation.alt_pause_key)
+        else:
+            alt_hotkey, alt_cancel_key, alt_reset_key, alt_pause_key = self.pending_alt_keys
         try:
             pause_duration_ms = int(self.pause_duration_var.get())
             reset_delay_ms = int(self.reset_delay_var.get())
@@ -218,14 +227,14 @@ class AutosaveMixin:
             mode=self.mode_var.get(),
             enabled=self.rotation_enabled_var.get(),
             hotkey=self.pending_hotkey,
-            alt_hotkey=old_rotation.alt_hotkey if old_rotation else None,
+            alt_hotkey=alt_hotkey,
             cancel_key=self.pending_cancel_key,
-            alt_cancel_key=old_rotation.alt_cancel_key if old_rotation else None,
+            alt_cancel_key=alt_cancel_key,
             reset_key=self.pending_reset_key,
-            alt_reset_key=old_rotation.alt_reset_key if old_rotation else None,
+            alt_reset_key=alt_reset_key,
             reset_delay_ms=reset_delay_ms,
             pause_key=self.pending_pause_key,
-            alt_pause_key=old_rotation.alt_pause_key if old_rotation else None,
+            alt_pause_key=alt_pause_key,
             pause_mode=self.pause_mode_var.get(),
             pause_duration_ms=pause_duration_ms,
             folder=self.folder_var.get().strip(),
@@ -285,6 +294,7 @@ class AutosaveMixin:
         either way."""
         renamed = old_rotation is not None and old_rotation.name != rotation.name
         moved = old_rotation is not None and (renamed or old_rotation.folder != rotation.folder)
+        unchanged = old_rotation is not None and not moved and old_rotation.to_dict() == rotation.to_dict()
         # Disk first, bookkeeping after: if the write raises (see the caller),
         # nothing in memory has been changed to match a save that never happened.
         if moved:
@@ -304,6 +314,11 @@ class AutosaveMixin:
         if moved:
             self.rotation_manager.unload(old_rotation.name)
             del self.rotations[old_rotation.name]
+        if unchanged:
+            # Nothing the runner uses changed: keep old_rotation (the object
+            # the runner holds) rather than reloading, which would stop a
+            # running rotation on every unrelated save (e.g. Test Run's).
+            return
         self.rotation_manager.load(rotation)
         self.rotations[rotation.name] = rotation
 
@@ -328,9 +343,15 @@ class AutosaveMixin:
         discard those edits. Without this, leaving silently threw them away.
         True = go ahead."""
         self._flush_pending_autosave()
-        problem = self.rotation_form_error_var.get().strip()
-        if not problem:
+        problems = [text for text in (
+            self.rotation_form_error_var.get().strip(),
+            # An invalid step/condition field never applies, so it's lost too.
+            self.step_form_error_var.get().strip() and f"Selected step: {self.step_form_error_var.get().strip()}",
+            self.gate_form_error_var.get().strip() and f"Condition: {self.gate_form_error_var.get().strip()}",
+        ) if text]
+        if not problems:
             return True
+        problem = "\n".join(problems)
         shown_name = self.name_var.get().strip() or "This rotation"
         return messagebox.askyesno(
             "Discard unsaved changes?",

@@ -2,7 +2,7 @@
 Type=Application
 Name=poe2bot
 Comment=POE2 rotation bot
-Exec=sh -c 'cd "$(dirname "%k")" && exec ./launch-steamdeck-sudo.sh'
+Exec=sh -c 'cd "$(dirname "$1")" && exec ./launch-steamdeck-sudo.sh' sh %k
 Terminal=true
 Icon=utilities-terminal
 Categories=Game;
