@@ -5,19 +5,20 @@ gates the "Updates" section in Settings entirely off for anything that isn't
 a frozen (PyInstaller) build, since a plain `python main.py` run has no
 build artifact to replace itself with.
 
-What "update" means here: the CI workflow for each platform
-(.github/workflows/build-steamdeck.yml, .github/workflows/build-windows.yml)
-publishes its own single ROLLING GitHub Release (tag `_RELEASE_TAG`,
-platform-specific -- see _PLATFORM below), replacing its one attached bundle
-on every push -- not a versioned release history. There's no semantic
-version number; "version" is just the git commit short SHA the running
-build was made from (baked into a VERSION file next to the executable),
-compared against whatever SHA that release's own body currently records.
-This is meant for fast iteration while developing these ports, not a
-polished release channel.
+What "update" means here: pushing a version tag (vMAJOR.MINOR.PATCH) runs
+.github/workflows/release.yml, which publishes one GitHub Release holding
+both platforms' bundles plus a .sha256 file for each -- the same model as
+PoE MultiTool. Merging to main alone publishes nothing. The running build's
+version is the VERSION file the workflow bakes in next to the executable;
+check_for_update() compares it with the tag of GitHub's "latest release"
+and offers the bundle for this platform (see _PLATFORM below) when the
+release is newer. The download is verified against its .sha256 file before
+anything is extracted.
 """
+import hashlib
 import json
 import os
+import re
 import shutil
 import ssl
 import subprocess
@@ -52,13 +53,15 @@ _PLATFORM = "win32" if sys.platform == "win32" else "linux"
 _SSL_CONTEXT = ssl.create_default_context(cafile=certifi.where())
 
 _REPO = "Walker60/POE2Rotation"
-# Each platform publishes to its own rolling release tag/bundle format, built
-# by its own CI workflow -- a Windows build has no business being offered to
-# a Linux install or vice versa, so which one this running build even asks
-# about is picked once, here, from the platform it's actually running on.
-_RELEASE_TAG = "windows-latest" if _PLATFORM == "win32" else "steamdeck-latest"
+# Each release carries both platforms' bundles; a Windows build has no
+# business being offered to a Linux install or vice versa, so which asset this
+# running build asks for is picked once, here.
+_ASSET_NAME = "poe2bot-windows-x86_64.zip" if _PLATFORM == "win32" else "poe2bot-steamdeck-linux-x86_64.tar.gz"
 _ASSET_SUFFIX = ".zip" if _PLATFORM == "win32" else ".tar.gz"
-_API_URL = f"https://api.github.com/repos/{_REPO}/releases/tags/{_RELEASE_TAG}"
+# "latest" never returns drafts or pre-releases, so the old rolling
+# windows-latest/steamdeck-latest pre-releases are never picked up here.
+_API_URL = f"https://api.github.com/repos/{_REPO}/releases/latest"
+_VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
 _REQUEST_HEADERS = {"Accept": "application/vnd.github+json", "User-Agent": "poe2bot-updater"}
 _CHECK_TIMEOUT_S = 15
 _DOWNLOAD_TIMEOUT_S = 120
@@ -91,15 +94,26 @@ class UpdateCheckFailed(Exception):
 
 
 class UpdateInfo:
-    def __init__(self, version: str, download_url: str, published_at: str):
+    def __init__(self, version: str, download_url: str, published_at: str, checksum_url: str = "",
+                 notes: str = ""):
         self.version = version
         self.download_url = download_url
         self.published_at = published_at
+        self.checksum_url = checksum_url
+        self.notes = notes
+
+
+def parse_version(text: str) -> "tuple[int, int, int] | None":
+    """(major, minor, patch) from "1.2.3" or "v1.2.3"; None for anything
+    else, such as "dev" or the commit SHA builds made before tagged
+    releases carried in their VERSION file."""
+    match = _VERSION_RE.match((text or "").strip())
+    return tuple(int(part) for part in match.groups()) if match else None
 
 
 def current_version() -> str:
-    """The running build's own git short SHA, read from the VERSION file
-    the CI workflow writes next to the executable. "dev" if not running
+    """The running build's version ("1.2.3"), read from the VERSION file
+    the release workflow writes next to the executable. "dev" if not running
     from a frozen (PyInstaller) build, or that file is missing/unreadable
     for any reason -- never an error, since this is also called from
     non-Linux/non-frozen contexts just to display in Settings."""
@@ -114,7 +128,7 @@ def current_version() -> str:
 
 
 def check_for_update() -> "UpdateInfo | None":
-    """Queries the rolling release; None if its version matches
+    """Queries the latest release; None if it isn't newer than
     current_version() (nothing to do), else an UpdateInfo describing what's
     available. Raises UpdateCheckFailed on any network/parsing/content
     problem -- callers must show that to the user rather than treating it
@@ -125,31 +139,51 @@ def check_for_update() -> "UpdateInfo | None":
             data = json.load(response)
     except urllib.error.HTTPError as e:
         if e.code == 404:
-            raise UpdateCheckFailed(
-                "No build has been published yet for this platform (the "
-                f"'{_RELEASE_TAG}' release doesn't exist).")
+            raise UpdateCheckFailed("No release has been published yet.")
         raise UpdateCheckFailed(f"GitHub returned an error: HTTP {e.code}")
     except urllib.error.URLError as e:
         raise UpdateCheckFailed(f"Could not reach GitHub: {e.reason}")
     except (json.JSONDecodeError, OSError, UnicodeDecodeError) as e:
         raise UpdateCheckFailed(f"Unexpected response from GitHub: {e}")
 
-    remote_version = (data.get("body") or "").strip()
-    if not remote_version:
-        raise UpdateCheckFailed("Latest release has no version recorded in its body -- can't compare.")
-
-    assets = data.get("assets") or []
-    asset = next((a for a in assets if a.get("name", "").endswith(_ASSET_SUFFIX)), None)
-    if not asset or not asset.get("browser_download_url"):
-        raise UpdateCheckFailed("Latest release has no downloadable bundle attached.")
-    download_url = asset["browser_download_url"]
-    host = urllib.parse.urlparse(download_url).netloc
-    if not any(host == h or host.endswith("." + h) for h in _ALLOWED_DOWNLOAD_HOSTS):
-        raise UpdateCheckFailed(f"Refusing to download from an unexpected host: {host!r}")
-
-    if remote_version == current_version():
+    tag = data.get("tag_name") or ""
+    remote = parse_version(tag)
+    if remote is None:
+        raise UpdateCheckFailed(f"Latest release's tag {tag!r} isn't a version number (vMAJOR.MINOR.PATCH).")
+    local = parse_version(current_version())
+    # A build with no parseable version (one made before tagged releases)
+    # is older than any release.
+    if local is not None and remote <= local:
         return None
-    return UpdateInfo(version=remote_version, download_url=download_url, published_at=data.get("published_at", ""))
+
+    assets = {a.get("name"): a.get("browser_download_url") for a in data.get("assets") or []}
+    download_url = assets.get(_ASSET_NAME)
+    checksum_url = assets.get(_ASSET_NAME + ".sha256")
+    if not download_url:
+        raise UpdateCheckFailed(f"Release {tag} has no {_ASSET_NAME} attached.")
+    if not checksum_url:
+        raise UpdateCheckFailed(f"Release {tag} has no checksum file for {_ASSET_NAME}.")
+    for url in (download_url, checksum_url):
+        host = urllib.parse.urlparse(url).netloc
+        if not any(host == h or host.endswith("." + h) for h in _ALLOWED_DOWNLOAD_HOSTS):
+            raise UpdateCheckFailed(f"Refusing to download from an unexpected host: {host!r}")
+    return UpdateInfo(version=".".join(map(str, remote)), download_url=download_url,
+                      published_at=data.get("published_at", ""), checksum_url=checksum_url,
+                      notes=data.get("body") or "")
+
+
+def _expected_sha256(checksum_url: str) -> str:
+    """The hex digest from a `sha256sum`-format file ("<hex>  <name>")."""
+    request = urllib.request.Request(checksum_url, headers=_REQUEST_HEADERS)
+    try:
+        with urllib.request.urlopen(request, timeout=_CHECK_TIMEOUT_S, context=_SSL_CONTEXT) as response:
+            text = response.read(4096).decode("ascii", errors="replace")
+    except (urllib.error.URLError, OSError) as e:
+        raise UpdateCheckFailed(f"Could not download the checksum file: {e}")
+    digest = text.split()[0].lower() if text.split() else ""
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise UpdateCheckFailed("The release's checksum file is malformed.")
+    return digest
 
 
 def _copy_user_data(old_dir: str, new_dir: str) -> None:
@@ -240,6 +274,8 @@ def download_and_install(update_info: "UpdateInfo", progress_callback=None) -> N
         archive_path = os.path.join(tmp_dir, "update" + _ASSET_SUFFIX)
         if progress_callback:
             progress_callback("Downloading...", None)
+        expected_digest = _expected_sha256(update_info.checksum_url)
+        hasher = hashlib.sha256()
         request = urllib.request.Request(update_info.download_url, headers=_REQUEST_HEADERS)
         with urllib.request.urlopen(request, timeout=_DOWNLOAD_TIMEOUT_S, context=_SSL_CONTEXT) as response, \
                 open(archive_path, "wb") as out_file:
@@ -251,9 +287,15 @@ def download_and_install(update_info: "UpdateInfo", progress_callback=None) -> N
                 if not chunk:
                     break
                 out_file.write(chunk)
+                hasher.update(chunk)
                 downloaded_bytes += len(chunk)
                 if progress_callback and total_bytes:
                     progress_callback("Downloading...", downloaded_bytes / total_bytes)
+
+        if hasher.hexdigest() != expected_digest:
+            raise UpdateCheckFailed(
+                "The download doesn't match the release's checksum (corrupted or incomplete). "
+                "Nothing was changed; try again.")
 
         if progress_callback:
             progress_callback("Extracting...", None)

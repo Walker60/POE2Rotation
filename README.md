@@ -116,30 +116,42 @@ Two things worth knowing:
 
 ## Pre-built Windows executable and auto-update
 
-Besides running from source (`python main.py` above), every push to this repo's
-`main`/`steam-deck-linux-support` branches also runs
-[`.github/workflows/build-windows.yml`](.github/workflows/build-windows.yml), which
-builds a self-contained Windows bundle (a full Python + Tcl/Tk + every dependency, via
-PyInstaller — see `packaging/windows.spec`) needing nothing else installed on the
-target machine. Grab it once from the workflow's Actions artifact
-(`poe2bot-windows-x86_64`) or the `windows-latest` GitHub Release, extract it anywhere,
-and run the `poe2bot.exe` inside it directly.
+Besides running from source (`python main.py` above), each release ships a
+self-contained Windows bundle (a full Python + Tcl/Tk + every dependency, via
+PyInstaller — see `packaging/windows.spec`) that needs nothing else installed. Download
+[poe2bot-windows-x86_64.zip](https://github.com/Walker60/POE2Rotation/releases/latest/download/poe2bot-windows-x86_64.zip)
+from the latest release, extract it anywhere you can write to (not Program Files, since
+it replaces itself when it updates), and run the `poe2bot.exe` inside it.
 
-After that, use **Settings → Check for Updates** inside the app instead of downloading
-by hand again: it checks the same rolling release, and if the git commit SHA it was
-built from differs from the one currently running, downloads and installs the new
-build in place, then offers to restart into it. This mirrors the Steam Deck build's own
-self-update mechanism below, with one Windows-specific wrinkle: a running .exe's own
-folder can't reliably be renamed/replaced out from under itself the way it can on
-Linux, so clicking "restart now" hands the actual swap off to a short-lived helper
-script that waits for the app to fully close first, rather than swapping immediately
-the way the Linux build does — functionally the same end result, just deferred a few
-seconds until after the app exits.
+After that, use **File → Check for updates** (or **Settings → Check for Updates**)
+inside the app instead of downloading by hand again. It reads the latest release on
+GitHub; if that release's version is newer than the running one, it downloads the
+bundle, checks its SHA-256 against the release's checksum file, installs it in place,
+then offers to restart into it. A running .exe's folder can't be replaced while it
+runs, so on Windows "restart now" hands the swap to a short helper script that waits
+for the app to close first. The version is shown at the bottom right of the main window.
 
-This is a first build pipeline (and this Windows self-update mechanism specifically is
-newer than the Linux one it's modeled on), not a polished release channel — see the
-Steam Deck section right below for the fuller story on what "rolling release" and
-"version" mean here, both of which apply identically to the Windows build.
+### Publishing a release
+
+Merging to `main` does not update installed copies. To ship, push a version tag:
+
+```
+git tag v1.1.0
+git push origin v1.1.0
+```
+
+(or use **Draft a new release** on GitHub, which creates the tag). The **Release**
+workflow ([`.github/workflows/release.yml`](.github/workflows/release.yml)) builds the
+Windows and Steam Deck bundles, stamps them with the tag's version, and publishes one
+release holding both, each with a `.sha256` checksum file, and auto-generated notes.
+Installed copies see it the next time they check for updates. Running the workflow by
+hand from the Actions tab builds both bundles as downloadable artifacts without
+publishing anything, for testing a build.
+
+Copies installed before tagged releases existed read the old rolling
+`windows-latest`/`steamdeck-latest` pre-releases. While those exist, the Release
+workflow also posts each new build to them, so those copies update themselves once
+into a build that reads tagged releases. They can be deleted once no old copies remain.
 
 ## Steam Deck / Linux (experimental)
 
@@ -154,23 +166,18 @@ work, check the specific caveats called out in `poe2bot/focus.py` and
 
 ### Getting it onto the Deck
 
-**Option A (recommended): the pre-built bundle.** Every push to this repo's
-`main`/`steam-deck-linux-support` branches runs
-[`.github/workflows/build-steamdeck.yml`](.github/workflows/build-steamdeck.yml),
-which builds a self-contained folder (a full Python + Tcl/Tk + every
-dependency, via PyInstaller — see `packaging/linux.spec`) on a Linux runner.
-**The very first time**, download it from the workflow's Actions artifact
-(`poe2bot-steamdeck-linux-x86_64.tar.gz` — requires being logged into GitHub
-in a browser, since Actions artifacts have no public download link), extract
-it anywhere on the Deck, and run the `poe2bot` executable inside it directly
-— no `pip`, `pacman`, or Distrobox needed just to get Python/the dependencies
-in place.
+**Option A (recommended): the pre-built bundle.** Each release (see
+"Publishing a release" above) includes a self-contained folder (a full Python
++ Tcl/Tk + every dependency, via PyInstaller — see `packaging/linux.spec`)
+built on a Linux runner. **The very first time**, download
+[poe2bot-steamdeck-linux-x86_64.tar.gz](https://github.com/Walker60/POE2Rotation/releases/latest/download/poe2bot-steamdeck-linux-x86_64.tar.gz)
+from the latest release, extract it anywhere on the Deck, and run the
+`poe2bot` executable inside it directly — no `pip`, `pacman`, or Distrobox
+needed just to get Python/the dependencies in place.
 
 **"Permission denied" running `poe2bot` (e.g. via Dolphin's right-click → Run
 in Konsole)?** The extracted files lost their executable bit somewhere along
-the way — common when a GUI archive tool extracts the double-nested archive
-(GitHub always wraps an Actions artifact in an outer `.zip`, even though the
-one file inside it here is `poe2bot-steamdeck-linux-x86_64.tar.gz`) or when
+the way — common when a GUI archive tool extracts the archive or when
 the destination is an SD card formatted exFAT/FAT32, since neither supports
 Unix executable permissions at all — if that's the case, extract onto the
 Deck's main storage instead (e.g. `~/Games/poe2bot`), not the SD card. Fix it
@@ -191,17 +198,13 @@ poe2bot folder (or pass that folder's path as an argument to
 `setup-steamdeck-permissions.sh`, which does the same thing). Nothing recurs
 after this — going forward everything is created as your own user.
 
-**After that**, use **Settings → Check for Updates** inside the
-app itself instead of repeating this by hand: it checks a rolling GitHub
-Release the same workflow publishes (which, unlike a plain Actions artifact,
-has a permanent public download link) and, if the SHA it was built from
-differs from the one currently running, downloads and installs the new
-build in place, then offers to restart into it — no browser, no manual
-download/extract needed for every iteration. This is a first build pipeline
-(and a first self-update mechanism), not yet confirmed to actually run
-correctly on real Deck hardware — see the rest of this section for what
-still has to be true regardless of how you got the app onto the Deck, and
-report back what breaks.
+**After that**, use **File → Check for updates** inside the app itself
+instead of repeating this by hand: it reads the latest release, and if its
+version is newer than the running one, downloads the Steam Deck bundle,
+verifies its checksum, installs it in place, then offers to restart into it.
+This self-update mechanism is not yet confirmed on real Deck hardware — see
+the rest of this section for what still has to be true regardless of how you
+got the app onto the Deck, and report back what breaks.
 
 **Option B: install everything yourself**, e.g. inside
 [Distrobox](https://github.com/89luca89/distrobox) (a container that doesn't

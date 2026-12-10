@@ -12,9 +12,9 @@
 # MUST be built on Windows -- PyInstaller bundles the actual Python DLL,
 # Tcl/Tk, and every other shared library present on the machine that runs
 # it, so this cannot be cross-built from Linux. See
-# .github/workflows/build-windows.yml, which runs this automatically on a
-# windows-latest runner and publishes the result as a rolling GitHub
-# Release -- that's the intended way to produce this, not running
+# .github/workflows/release.yml, which runs this automatically on a
+# windows-latest runner for every version tag and publishes the result in
+# that tag's GitHub Release -- that's the intended way to produce this, not running
 # PyInstaller by hand, though `pyinstaller packaging/windows.spec` from a
 # repo checkout works identically if you ever need to build it yourself.
 import os
@@ -26,7 +26,7 @@ if sys.platform != "win32":
     raise SystemExit(
         "packaging/windows.spec must be built on Windows (it bundles the build "
         "machine's own Python/Tcl/Tk DLLs) -- see this file's own header comment, "
-        "and .github/workflows/build-windows.yml for the automated way to produce "
+        "and .github/workflows/release.yml for the automated way to produce "
         "this build.")
 
 # SPECPATH (injected by PyInstaller into this file's exec namespace) is

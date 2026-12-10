@@ -5,9 +5,9 @@
 #
 # MUST be built on Linux x86_64 -- PyInstaller bundles the actual shared
 # libraries (including Tcl/Tk) present on the machine that runs it, so this
-# cannot be cross-built from Windows. See .github/workflows/build-steamdeck.yml,
-# which runs this automatically on an Ubuntu runner and publishes the result
-# as a downloadable artifact -- that's the intended way to produce this, not
+# cannot be cross-built from Windows. See .github/workflows/release.yml,
+# which runs this automatically on an Ubuntu runner for every version tag and
+# publishes the result in that tag's GitHub Release -- that's the intended way to produce this, not
 # running PyInstaller by hand, though `pyinstaller packaging/linux.spec` from
 # a repo checkout works identically if you ever need to build it yourself
 # (e.g. inside the Distrobox container from README's Steam Deck section).
@@ -21,7 +21,7 @@ if not sys.platform.startswith("linux"):
     raise SystemExit(
         "packaging/linux.spec must be built on Linux (it bundles the build "
         "machine's own Tcl/Tk and shared libraries) -- see this file's own "
-        "header comment, and .github/workflows/build-steamdeck.yml for the "
+        "header comment, and .github/workflows/release.yml for the "
         "automated way to produce this build.")
 
 # SPECPATH (injected by PyInstaller into this file's exec namespace) is

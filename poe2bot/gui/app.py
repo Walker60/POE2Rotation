@@ -45,7 +45,7 @@ log = get_logger()
 
 
 def _version_label() -> str:
-    """'v<git short SHA>' for packaged builds (see updater.current_version);
+    """'v<version>' for packaged builds (see updater.current_version);
     from a source checkout, the checkout's own SHA if git is available."""
     version = updater.current_version()
     if version != "dev":
