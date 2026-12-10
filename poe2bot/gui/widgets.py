@@ -122,10 +122,9 @@ class CollapsibleSection(ttk.Frame):
         header.pack(fill="x")
         self._indicator_var = tk.StringVar()
         indicator = ttk.Label(header, textvariable=self._indicator_var, width=2, cursor="hand2",
-                              foreground=theme.ACCENT_COLOR)
+                              foreground=theme.MUTED_COLOR)
         indicator.pack(side="left")
-        title_label = ttk.Label(header, text=title, font=theme.heading_font(parent), cursor="hand2",
-                                foreground=theme.ACCENT_COLOR)
+        title_label = ttk.Label(header, text=title, font=theme.heading_font(parent), cursor="hand2")
         title_label.pack(side="left")
         clickable = [header, indicator, title_label]
         if subtitle_var is not None:

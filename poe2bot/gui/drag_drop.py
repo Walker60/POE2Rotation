@@ -87,7 +87,7 @@ class DragDropMixin:
     """
 
     def _drop_target_color(self) -> str:
-        return theme.PALETTE["gold_bg"]
+        return theme.PALETTE["drop_target"]
 
     def _sorted_locations(self, iids):
         """Parses every iid into a (group_path, step_idx, cond_idx,

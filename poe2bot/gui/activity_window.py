@@ -32,7 +32,7 @@ class ActivityWindow(tk.Toplevel):
                                   # not here -- an empty window would size to near-nothing
         bg, _fg, _select_bg, _select_fg = theme.colors()
         self.configure(bg=bg)
-        self._paned = tk.PanedWindow(self, orient=tk.HORIZONTAL, sashwidth=6, bg=theme.PALETTE["grid"],
+        self._paned = tk.PanedWindow(self, orient=tk.HORIZONTAL, sashwidth=6, bg=theme.PALETTE["list_border"],
                                      bd=0, sashrelief="flat")
         self._paned.pack(fill="both", expand=True)
         self._panes = {}  # rotation name -> (LabelFrame, Text, dot Label, name Label)
@@ -55,11 +55,11 @@ class ActivityWindow(tk.Toplevel):
         self._paned.add(frame, minsize=PANE_MIN_WIDTH)
         self._panes[name] = (frame, text, dot_label, name_label)
         bg, fg, select_bg, select_fg = theme.colors()
-        text.configure(bg=theme.PALETTE["field"], fg=fg, insertbackground=fg,
+        text.configure(bg=theme.PALETTE["list"], fg=fg, insertbackground=fg,
                        selectbackground=select_bg, selectforeground=select_fg,
                        relief="flat", bd=0, highlightthickness=1,
-                       highlightbackground=theme.PALETTE["field_border"],
-                       highlightcolor=theme.PALETTE["gold"], padx=4, pady=2)
+                       highlightbackground=theme.PALETTE["list_border"],
+                       highlightcolor=theme.PALETTE["accent"], padx=4, pady=2)
         if not self._sized_once:
             self._sized_once = True
             geometry.size_window_to_contents(self, min_width=900, min_height=400)

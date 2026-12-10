@@ -486,17 +486,22 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
 
     def _build_menu_bar(self):
         """A File menu like PoE MultiTool's: Settings, Check for updates
-        (packaged builds only, see updater.IS_SUPPORTED) and Quit."""
-        menubar = tk.Menu(self, **theme.menu_colors())
-        file_menu = tk.Menu(menubar, tearoff=0, **theme.menu_colors())
+        (packaged builds only, see updater.IS_SUPPORTED) and Quit. Built as a
+        themed in-window bar (a ttk.Menubutton) rather than a native Tk
+        menubar, because Windows draws the native one in the system's light
+        colors and Tk can't change that."""
+        bar = ttk.Frame(self, style=theme.MENU_BAR_STYLE, padding=(4, 2))
+        bar.pack(side="top", fill="x")
+        file_button = ttk.Menubutton(bar, text="File", style=theme.MENU_BUTTON_STYLE)
+        file_button.pack(side="left")
+        file_menu = tk.Menu(file_button, tearoff=0, **theme.menu_colors())
         file_menu.add_command(label="Settings\u2026", accelerator="Ctrl+,",
                               command=self._on_show_settings_clicked)
         if updater.IS_SUPPORTED:
             file_menu.add_command(label="Check for updates", command=self._on_check_for_updates_clicked)
         file_menu.add_separator()
         file_menu.add_command(label=f"Quit {theme.APP_TITLE}", accelerator="Ctrl+Q", command=self._on_close)
-        menubar.add_cascade(label="File", menu=file_menu)
-        self.configure(menu=menubar)
+        file_button.configure(menu=file_menu)
         self.bind("<Control-comma>", lambda _e: self._on_show_settings_clicked())
         self.bind("<Control-q>", lambda _e: self._on_close())
         self.bind("<Control-Q>", lambda _e: self._on_close())

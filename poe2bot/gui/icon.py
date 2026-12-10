@@ -3,12 +3,14 @@ dark rounded square with a gold outline and a bold gold letter. Drawn with
 Pillow at 4x size and scaled down, so edges are anti-aliased."""
 from PIL import Image, ImageDraw, ImageFont, ImageTk
 
-from poe2bot.gui import theme
 from poe2bot.log_setup import get_logger
 
 log = get_logger()
 
 _LETTER = "R"
+# PoE MultiTool's own icon colors (its app.py): dark tile, gold outline and letter.
+_TILE = "#1c1f24"
+_GOLD = "#f2d27a"
 _SCALE = 4
 _BOLD_FONTS = ("segoeuib.ttf", "arialbd.ttf", "DejaVuSans-Bold.ttf", "LiberationSans-Bold.ttf")
 
@@ -33,9 +35,9 @@ def render(size: int = 64) -> Image.Image:
     radius = round(big * 12 / 64)
     draw.rounded_rectangle(
         (inset, inset, big - 1 - inset, big - 1 - inset), radius=radius,
-        fill=theme.PALETTE["menu"], outline=theme.PALETTE["gold"], width=2 * _SCALE)
+        fill=_TILE, outline=_GOLD, width=2 * _SCALE)
     font = _load_font(round(big * 35 / 64))
-    draw.text((big / 2, big / 2), _LETTER, font=font, fill=theme.PALETTE["gold"], anchor="mm")
+    draw.text((big / 2, big / 2), _LETTER, font=font, fill=_GOLD, anchor="mm")
     return img.resize((size, size), Image.LANCZOS)
 
 
