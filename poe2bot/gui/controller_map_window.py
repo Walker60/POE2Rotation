@@ -2,7 +2,7 @@ import tkinter as tk
 from tkinter import ttk
 
 from poe2bot.controller import encode_controller_key
-from poe2bot.gui import geometry
+from poe2bot.gui import geometry, theme
 from poe2bot.gui.controller_layouts import CONTROLLER_LAYOUTS, CONTROLLER_TYPE_LABELS
 
 
@@ -37,7 +37,7 @@ class ControllerMapWindow(tk.Toplevel):
         super().__init__(master)
         self._on_select = on_select
         self._on_close = on_close
-        self.title(f"Map Controller Button — {CONTROLLER_TYPE_LABELS[controller_type]}")
+        self.title(f"{theme.APP_TITLE} — Map Controller Button ({CONTROLLER_TYPE_LABELS[controller_type]})")
         self.resizable(False, False)
         bg = ttk.Style().lookup("TFrame", "background")
         if bg:
@@ -46,7 +46,7 @@ class ControllerMapWindow(tk.Toplevel):
         container = ttk.Frame(self, padding=12)
         container.pack(fill="both", expand=True)
         ttk.Label(container, text="Click the button to use.",
-                  foreground="gray").pack(anchor="w", pady=(0, 8))
+                  style=theme.HINT_LABEL_STYLE).pack(anchor="w", pady=(0, 8))
 
         groups_row = ttk.Frame(container)
         groups_row.pack()

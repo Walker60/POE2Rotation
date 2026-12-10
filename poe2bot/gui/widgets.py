@@ -34,7 +34,7 @@ def make_scrollable_area(parent, *, horizontal: bool = False, padding: int = 0):
     no <MouseWheel> event of its own)."""
     container = ttk.Frame(parent)
     container.pack(fill="both", expand=True)
-    canvas = tk.Canvas(container, highlightthickness=0, bd=0, bg=ttk.Style().lookup("TFrame", "background"))
+    canvas = tk.Canvas(container, highlightthickness=0, bd=0, bg=theme.PALETTE["bg"])
     vscroll = ttk.Scrollbar(container, orient="vertical", command=canvas.yview)
     canvas.configure(yscrollcommand=vscroll.set)
     if horizontal:
@@ -121,13 +121,15 @@ class CollapsibleSection(ttk.Frame):
         header = ttk.Frame(self, cursor="hand2")
         header.pack(fill="x")
         self._indicator_var = tk.StringVar()
-        indicator = ttk.Label(header, textvariable=self._indicator_var, width=2, cursor="hand2")
+        indicator = ttk.Label(header, textvariable=self._indicator_var, width=2, cursor="hand2",
+                              foreground=theme.ACCENT_COLOR)
         indicator.pack(side="left")
-        title_label = ttk.Label(header, text=title, font=theme.heading_font(parent), cursor="hand2")
+        title_label = ttk.Label(header, text=title, font=theme.heading_font(parent), cursor="hand2",
+                                foreground=theme.ACCENT_COLOR)
         title_label.pack(side="left")
         clickable = [header, indicator, title_label]
         if subtitle_var is not None:
-            subtitle_label = ttk.Label(header, textvariable=subtitle_var, foreground="gray", cursor="hand2")
+            subtitle_label = ttk.Label(header, textvariable=subtitle_var, style=theme.HINT_LABEL_STYLE, cursor="hand2")
             subtitle_label.pack(side="left", padx=(8, 0))
             clickable.append(subtitle_label)
         for widget in clickable:

@@ -27,27 +27,15 @@ class ActivityWindow(tk.Toplevel):
 
     def __init__(self, master):
         super().__init__(master)
-        self.title("Rotation Activity")
+        self.title(f"{theme.APP_TITLE} — Rotation Activity")
         self._sized_once = False  # size_window_to_contents runs once the first pane exists,
                                   # not here -- an empty window would size to near-nothing
-        bg = ttk.Style().lookup("TFrame", "background")
-        if bg:
-            self.configure(bg=bg)
-        self._paned = tk.PanedWindow(self, orient=tk.HORIZONTAL, sashwidth=6)
+        bg, _fg, _select_bg, _select_fg = theme.colors()
+        self.configure(bg=bg)
+        self._paned = tk.PanedWindow(self, orient=tk.HORIZONTAL, sashwidth=6, bg=theme.PALETTE["grid"],
+                                     bd=0, sashrelief="flat")
         self._paned.pack(fill="both", expand=True)
         self._panes = {}  # rotation name -> (LabelFrame, Text, dot Label, name Label)
-        self.refresh_theme()
-
-    def refresh_theme(self):
-        """Re-applies theme-derived colors to every plain-tk widget this
-        window owns -- called once at construction and again from
-        App._toggle_theme(), since sv_ttk never restyles tk.PanedWindow/
-        tk.Text on its own."""
-        bg, fg, select_bg, select_fg = theme.colors()
-        self._paned.configure(bg=bg)
-        for _frame, text, _dot, _name_label in self._panes.values():
-            text.configure(bg=bg, fg=fg, insertbackground=fg,
-                            selectbackground=select_bg, selectforeground=select_fg)
 
     def ensure_pane(self, name: str):
         if name in self._panes:
@@ -67,8 +55,11 @@ class ActivityWindow(tk.Toplevel):
         self._paned.add(frame, minsize=PANE_MIN_WIDTH)
         self._panes[name] = (frame, text, dot_label, name_label)
         bg, fg, select_bg, select_fg = theme.colors()
-        text.configure(bg=bg, fg=fg, insertbackground=fg,
-                        selectbackground=select_bg, selectforeground=select_fg)
+        text.configure(bg=theme.PALETTE["field"], fg=fg, insertbackground=fg,
+                       selectbackground=select_bg, selectforeground=select_fg,
+                       relief="flat", bd=0, highlightthickness=1,
+                       highlightbackground=theme.PALETTE["field_border"],
+                       highlightcolor=theme.PALETTE["gold"], padx=4, pady=2)
         if not self._sized_once:
             self._sized_once = True
             geometry.size_window_to_contents(self, min_width=900, min_height=400)

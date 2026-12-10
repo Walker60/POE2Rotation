@@ -13,8 +13,8 @@ from poe2bot.log_setup import get_logger
 
 log = get_logger()
 
-_MATCH_COLOR = "#50fa7b"    # Dracula green -- reads as "good" regardless of theme
-_NO_MATCH_COLOR = "#ff5555"  # Dracula red == theme.DANGER_COLOR
+_MATCH_COLOR = theme.SUCCESS_COLOR
+_NO_MATCH_COLOR = theme.DANGER_COLOR
 
 _DEFAULT_CONFIDENCE = 0.90
 _HIDE_WINDOW_DELAY_MS = 150   # lets self.withdraw() actually finish hiding before an overlay opens
@@ -410,7 +410,7 @@ class CalibrationMixin:
                 image = tk.PhotoImage(file=templates.template_path(condition.template))
                 preview.image = image  # keep a reference -- Tk drops it otherwise
                 ttk.Label(preview, image=image).pack(padx=8, pady=8)
-                ttk.Label(preview, text="(saved template shown above)", foreground="gray").pack()
+                ttk.Label(preview, text="(saved template shown above)", style=theme.HINT_LABEL_STYLE).pack()
             except Exception as e:
                 ttk.Label(preview, text=f"Could not load saved template: {e}",
                           foreground=theme.DANGER_COLOR, wraplength=280, justify="left").pack(padx=8, pady=8)
@@ -420,10 +420,10 @@ class CalibrationMixin:
                   font=("Segoe UI", 14, "bold")).pack(pady=(4, 0))
         scale_note = calibration_scale_note(condition)
         if scale_note:
-            ttk.Label(preview, text=scale_note, foreground="gray").pack()
+            ttk.Label(preview, text=scale_note, style=theme.HINT_LABEL_STYLE).pack()
         if condition.negate:
             ttk.Label(preview, text="(Negate is on -- this already reflects the inverted result)",
-                      foreground="gray").pack(pady=(0, 8))
+                      style=theme.HINT_LABEL_STYLE).pack(pady=(0, 8))
         else:
             ttk.Frame(preview, height=8).pack()
         ttk.Button(preview, text="OK", style=theme.ACCENT_BUTTON_STYLE, command=preview.destroy).pack(pady=(0, 8))
@@ -460,7 +460,7 @@ class CalibrationMixin:
         application entirely -- grab_set() is local to this Tk app."""
         self._pending_grab_capture_fn = capture_fn
         dialog = tk.Toplevel(self)
-        dialog.title("Waiting for Screen Grab")
+        dialog.title(f"{theme.APP_TITLE} — Waiting for Screen Grab")
         dialog.transient(self)
         bg = ttk.Style().lookup("TFrame", "background")
         if bg:
@@ -470,7 +470,7 @@ class CalibrationMixin:
         ttk.Label(frame, justify="center",
                   text=f"Press {display_name(hotkey)} any time -- even with another\n"
                        "window focused -- to grab the screen.").pack(pady=(0, 8))
-        ttk.Label(frame, text="Waiting...", foreground="gray").pack()
+        ttk.Label(frame, text="Waiting...", style=theme.HINT_LABEL_STYLE).pack()
         ttk.Button(frame, text="Cancel", style=theme.DANGER_BUTTON_STYLE,
                    command=self._cancel_grab_wait).pack(pady=(12, 0))
         dialog.protocol("WM_DELETE_WINDOW", self._cancel_grab_wait)

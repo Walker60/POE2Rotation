@@ -1,5 +1,7 @@
 from tkinter import ttk
 
+from poe2bot.gui import theme
+
 from poe2bot.models import MAX_GROUP_NESTING_DEPTH, ConditionGroup
 
 
@@ -85,8 +87,7 @@ class DragDropMixin:
     """
 
     def _drop_target_color(self) -> str:
-        color = ttk.Style().lookup("Treeview", "background", ("selected",))
-        return color or "#4a6984"
+        return theme.PALETTE["gold_bg"]
 
     def _sorted_locations(self, iids):
         """Parses every iid into a (group_path, step_idx, cond_idx,

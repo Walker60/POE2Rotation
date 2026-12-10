@@ -1,7 +1,7 @@
 import tkinter as tk
 from tkinter import ttk
 
-from poe2bot.gui import geometry
+from poe2bot.gui import geometry, theme
 from poe2bot.hotkeys import display_name
 
 
@@ -23,7 +23,7 @@ class HotkeyMapWindow(tk.Toplevel):
     def __init__(self, master):
         super().__init__(master)
         self._master = master
-        self.title("Hotkey Map")
+        self.title(f"{theme.APP_TITLE} — Hotkey Map")
         bg = ttk.Style().lookup("TFrame", "background")
         if bg:
             self.configure(bg=bg)
@@ -52,8 +52,8 @@ class HotkeyMapWindow(tk.Toplevel):
         self.tree.configure(yscrollcommand=scroll.set)
         self.tree.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
-        self.tree.tag_configure("key_conflict", foreground="#ff5555")
-        self.tree.tag_configure("rotation_disabled", foreground="gray")
+        self.tree.tag_configure("key_conflict", foreground=theme.DANGER_COLOR)
+        self.tree.tag_configure("rotation_disabled", foreground=theme.MUTED_COLOR)
 
         ttk.Button(container, text="Refresh", command=self.refresh).pack(pady=(8, 0))
         self.refresh()

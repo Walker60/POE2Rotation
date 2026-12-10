@@ -8,6 +8,7 @@ from poe2bot import storage
 from poe2bot.hotkeys import display_name
 from poe2bot.models import Rotation, folder_path_problem, folder_in_scope
 from poe2bot.gui import dialogs as messagebox
+from poe2bot.gui import theme
 from poe2bot.gui.constants import STATUS_LABELS
 
 
@@ -175,7 +176,7 @@ class RotationListMixin:
         # was never destroyed, so they piled up over a session.
         menu = getattr(self, "_rotation_context_menu", None)
         if menu is None:
-            menu = self._rotation_context_menu = tk.Menu(self, tearoff=0)
+            menu = self._rotation_context_menu = tk.Menu(self, tearoff=0, **theme.menu_colors())
         menu.delete(0, "end")
         item_specific = True
         if item_id.startswith("folder:"):

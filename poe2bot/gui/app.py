@@ -18,7 +18,8 @@ from poe2bot.log_setup import get_logger
 from poe2bot.models import Rotation, replace_step_fields, folder_in_scope, iter_steps
 
 from poe2bot.gui import dialogs as messagebox
-from poe2bot.gui import geometry, theme
+from poe2bot.gui import geometry, icon, theme
+from poe2bot.gui.theme import APP_TITLE
 from poe2bot.gui.activity_window import ActivityWindow
 from poe2bot.gui.controller_layouts import CONTROLLER_TYPE_LABELS, controller_type_from_label
 from poe2bot.gui.controller_map_window import ControllerMapWindow
@@ -43,17 +44,32 @@ from poe2bot.gui.constants import STATUS_COLORS
 log = get_logger()
 
 
+def _version_label() -> str:
+    """'v<git short SHA>' for packaged builds (see updater.current_version);
+    from a source checkout, the checkout's own SHA if git is available."""
+    version = updater.current_version()
+    if version != "dev":
+        return f"v{version}"
+    try:
+        sha = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"], cwd=os.path.dirname(os.path.abspath(__file__)),
+            capture_output=True, text=True, timeout=2,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        sha = ""
+    return f"dev {sha}" if sha else "dev"
+
+
 class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
           CalibrationMixin, ConditionsMixin, ConditionGroupsMixin, SkillConditionGroupsMixin, GateEditorMixin,
           HotkeysMixin, AutosaveMixin, UpdaterMixin, ControllerDriverMixin):
     def __init__(self):
         super().__init__()
-        self.title("POE2 Rotation Bot")
+        self.title(APP_TITLE)
 
         state = app_state.load_state()
-        self._theme = state["theme"]
-        theme.apply_theme(self._theme, root=self)
-        self._sync_root_background()
+        theme.apply_theme(self)
+        self._app_icon = icon.set_app_icon(self)
 
         # Any of these five saved (non-None) overrides config.py's own env-var-or-
         # builtin default -- applied to the shared config module itself (not just
@@ -195,7 +211,7 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         them, so adding a new one only means updating this method and
         app_state.py, not hunting down every save_state(...) call site."""
         app_state.save_state(
-            self.active_folder, self.active_device, self.controller_type, self._theme,
+            self.active_folder, self.active_device, self.controller_type, "dark",
             self.game_process_name, self.panic_key,
             self.controller_min_tap_ms, self.controller_index, self.require_game_focus,
             self.screen_grab_hotkey, self.bot_toggle_hotkey)
@@ -427,6 +443,7 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         # right / top to bottom as it's called -- split out of one originally
         # ~420-line method purely for readability, not because any section is
         # reusable on its own; see each one's own docstring for what it owns.
+        self._build_menu_bar()
         self._build_bottom_bar()
         self._build_rotation_list_panel()
         right = self._build_rotation_form_header()
@@ -463,7 +480,26 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         # Same reasoning again -- bound to SettingsWindow's "Require game focus"
         # Checkbutton.
         self.require_game_focus_var = tk.BooleanVar(value=self.require_game_focus)
+        ttk.Label(bottom, text=_version_label(), style=theme.FOOTER_LABEL_STYLE).pack(
+            side="right", padx=(8, 0), anchor="s")
         ttk.Button(bottom, text="Settings...", command=self._on_show_settings_clicked).pack(side="right")
+
+    def _build_menu_bar(self):
+        """A File menu like PoE MultiTool's: Settings, Check for updates
+        (packaged builds only, see updater.IS_SUPPORTED) and Quit."""
+        menubar = tk.Menu(self, **theme.menu_colors())
+        file_menu = tk.Menu(menubar, tearoff=0, **theme.menu_colors())
+        file_menu.add_command(label="Settings\u2026", accelerator="Ctrl+,",
+                              command=self._on_show_settings_clicked)
+        if updater.IS_SUPPORTED:
+            file_menu.add_command(label="Check for updates", command=self._on_check_for_updates_clicked)
+        file_menu.add_separator()
+        file_menu.add_command(label=f"Quit {theme.APP_TITLE}", accelerator="Ctrl+Q", command=self._on_close)
+        menubar.add_cascade(label="File", menu=file_menu)
+        self.configure(menu=menubar)
+        self.bind("<Control-comma>", lambda _e: self._on_show_settings_clicked())
+        self.bind("<Control-q>", lambda _e: self._on_close())
+        self.bind("<Control-Q>", lambda _e: self._on_close())
 
     def _build_rotation_list_panel(self):
         """The left-hand column: Active Folder scope combo, the name filter,
@@ -481,7 +517,7 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         self.active_folder_combo.pack(side="left", padx=(4, 0))
         self.active_folder_combo.bind("<<ComboboxSelected>>", self._on_active_folder_changed)
 
-        ttk.Label(left, text="Rotations").pack(anchor="w")
+        ttk.Label(left, text="Rotations", style=theme.TITLE_LABEL_STYLE).pack(anchor="w", pady=(4, 2))
         filter_row = ttk.Frame(left)
         filter_row.pack(fill="x", pady=(2, 4))
         ttk.Label(filter_row, text="Filter:").pack(side="left")
@@ -501,7 +537,7 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         for status, color in STATUS_COLORS.items():
             if color:
                 self.rotation_tree.tag_configure(status, foreground=color)
-        self.rotation_tree.tag_configure("rotation_disabled", foreground="gray")
+        self.rotation_tree.tag_configure("rotation_disabled", foreground=theme.MUTED_COLOR)
         self._folder_nodes = {}   # folder path -> tree item id, rebuilt each _refresh_rotation_tree()
 
         new_btns = ttk.Frame(left)
@@ -545,7 +581,7 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         self.folder_var = tk.StringVar()
         ttk.Entry(folder_row, textvariable=self.folder_var).pack(side="left", fill="x", expand=True, padx=4)
         ttk.Label(folder_row, text="e.g. Bosses/HardMode (blank = ungrouped)",
-                  foreground="gray").pack(side="left")
+                  style=theme.HINT_LABEL_STYLE).pack(side="left")
         self._autosave_on_change(self.folder_var)
 
         mode_row = ttk.Frame(right)
@@ -624,7 +660,7 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         ttk.Label(keys_frame,
                   text="Cancel = e.g. your dodge key, stops instantly. Reset restarts from step 1. "
                        "Pause freezes in place.",
-                  foreground="gray").grid(row=4, column=0, columnspan=5, sticky="w", pady=(2, 0))
+                  style=theme.HINT_LABEL_STYLE).grid(row=4, column=0, columnspan=5, sticky="w", pady=(2, 0))
 
         reset_delay_row = ttk.Frame(self.hotkeys_section.body)
         reset_delay_row.pack(fill="x", pady=(8, 0))
@@ -646,7 +682,7 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         self._autosave_on_change(self.pause_mode_var)
         self._autosave_on_change(self.pause_duration_var)
         ttk.Label(pause_mode_row, text="freezes this rotation in place, resuming the same step",
-                  foreground="gray").pack(side="left", padx=(8, 0))
+                  style=theme.HINT_LABEL_STYLE).pack(side="left", padx=(8, 0))
 
     def _build_steps_tree(self, scroll_body: ttk.Frame):
         """The Skill Steps tree itself (steps/groups/conditions rows), its
@@ -685,7 +721,7 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         self.tree.bind("<B1-Motion>", self._on_tree_motion)
         self.tree.bind("<ButtonRelease-1>", self._on_tree_release)
         self.tree.tag_configure("drop_target", background=self._drop_target_color())
-        self.tree.tag_configure("step_disabled", foreground="gray")
+        self.tree.tag_configure("step_disabled", foreground=theme.MUTED_COLOR)
 
         ttk.Separator(scroll_body, orient="horizontal").pack(fill="x", pady=(0, 8))
 
@@ -765,7 +801,7 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         ttk.Label(repeat_row,
                   text="(hold the key once for Hold × Repeat ms, then a single Delay, instead of "
                        "repeating press/release + Delay Repeat times)",
-                  foreground="gray").pack(side="left", padx=(8, 0))
+                  style=theme.HINT_LABEL_STYLE).pack(side="left", padx=(8, 0))
 
         self.step_form_error_var = tk.StringVar(value="")
         self.step_form_error_label = ttk.Label(
@@ -808,7 +844,7 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
                   text="(with a condition selected, Add Image/Pixel/Timer Condition recalibrates it"
                        " instead of adding a new one -- same as double-clicking it;"
                        " use Move Up/Move Down in Skill Steps to reorder it)",
-                  foreground="gray").pack(side="left", padx=(8, 0))
+                  style=theme.HINT_LABEL_STYLE).pack(side="left", padx=(8, 0))
 
         skill_group_btns = ttk.Frame(body)
         skill_group_btns.pack(fill="x", pady=(6, 0))
@@ -818,7 +854,7 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
                   text="(combines several of this skill's own conditions with an All/Any rule and one"
                        " shared Action -- select it, then use Add Image/Pixel/Timer Condition above to"
                        " add conditions to it, or drag an existing condition onto its row)",
-                  foreground="gray").pack(side="left", padx=(8, 0))
+                  style=theme.HINT_LABEL_STYLE).pack(side="left", padx=(8, 0))
 
         group_btns = ttk.Frame(body)
         group_btns.pack(fill="x", pady=(6, 0))
@@ -831,7 +867,7 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
                        " Skill Steps, or drag an existing step onto it, to nest steps under it; drag a"
                        " rotation condition onto another one's row to nest it inside; with one selected,"
                        " these buttons recalibrate it instead of adding a new one)",
-                  foreground="gray").pack(side="left", padx=(8, 0))
+                  style=theme.HINT_LABEL_STYLE).pack(side="left", padx=(8, 0))
 
         ttk.Separator(body, orient="horizontal").pack(fill="x", pady=(8, 6))
 
@@ -891,14 +927,14 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         self.gate_match_summary_var = tk.StringVar()
         ttk.Label(self.gate_summary_row, textvariable=self.gate_match_summary_var).pack(side="left")
         ttk.Label(self.gate_summary_row, text="  (double-click this row in the list to recalibrate its match)",
-                  foreground="gray").pack(side="left")
+                  style=theme.HINT_LABEL_STYLE).pack(side="left")
         # Not packed here -- only shown for kind == "rotation_group".
 
         self.gate_nested_hint_label = ttk.Label(
             body,
             text="This condition is inside a Skill Condition Group -- its own Action/Timeout/Hold/Delay"
                  " are ignored; the group's own Action (above) applies instead.",
-            foreground="gray")
+            style=theme.HINT_LABEL_STYLE)
         # Not packed here -- only shown for a condition nested inside a Skill
         # Condition Group, see GateEditorMixin._refresh_gate_extra_visibility.
 
@@ -909,34 +945,11 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
 
     # ---- appearance -----------------------------------------------------------
 
-    def _sync_root_background(self):
-        """Plain tk widgets (the root window itself, and any raw tk.Toplevel
-        dialogs) aren't restyled by sv_ttk -- it only touches ttk widgets -- so
-        their background is kept in sync with the current theme's own frame
-        color here, queried live rather than hardcoded so it can't drift out of
-        sync if the theme's palette ever changes."""
-        bg = ttk.Style().lookup("TFrame", "background")
-        if bg:
-            self.configure(bg=bg)
-            if getattr(self, "editor_canvas", None) is not None:
-                self.editor_canvas.configure(bg=bg)
-
-    def _toggle_theme(self):
-        self._theme = theme.toggle_theme(self._theme)
-        theme.apply_theme(self._theme, root=self)
-        self._sync_root_background()
-        self.tree.tag_configure("drop_target", background=self._drop_target_color())
-        self._persist_app_state()
-        if self.settings_window is not None and self.settings_window.winfo_exists():
-            self.settings_window.refresh_theme()
-        if self.activity_window is not None and self.activity_window.winfo_exists():
-            self.activity_window.refresh_theme()
-
     # ---- title ----------------------------------------------------------------
 
     def _update_title(self):
         shown_name = self.editing_original_name or "New Rotation"
-        self.title(f"POE2 Rotation Bot -- {shown_name}")
+        self.title(f"{APP_TITLE} \u2014 {shown_name}")
 
     # ---- save ---------------------------------------------------------------
 

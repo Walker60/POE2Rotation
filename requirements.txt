@@ -17,7 +17,6 @@ opencv-python-headless>=4.8
 certifi
 psutil>=5.9
 Pillow>=10.0
-sv-ttk>=2.6.0
 vgamepad>=0.1.0
 
 # Linux-only (Steam Deck / SteamOS Desktop Mode) -- see README's Steam Deck

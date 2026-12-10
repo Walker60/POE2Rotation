@@ -6,7 +6,7 @@ from tkinter import ttk
 
 from poe2bot import updater
 from poe2bot.gui import dialogs as messagebox
-from poe2bot.gui import geometry
+from poe2bot.gui import geometry, theme
 from poe2bot.gui.controller_layouts import CONTROLLER_TYPE_LABELS
 from poe2bot.gui.widgets import make_scrollable_area
 from poe2bot.hotkeys import display_name
@@ -25,12 +25,9 @@ class SettingsWindow(tk.Toplevel):
     def __init__(self, master):
         super().__init__(master)
         self._master = master
-        self.title("Settings")
-        self._canvas = None  # set below -- a plain tk.Canvas, kept in sync with the
-                              # theme by hand the same way App._sync_root_background does
-        bg = ttk.Style().lookup("TFrame", "background")
-        if bg:
-            self.configure(bg=bg)
+        self.title(f"{theme.APP_TITLE} — Settings")
+        self._canvas = None  # set below -- the plain tk.Canvas backing the scroll area
+        self.configure(bg=theme.PALETTE["bg"])
 
         container = self._build_scroll_area()
 
@@ -48,7 +45,7 @@ class SettingsWindow(tk.Toplevel):
         ttk.Checkbutton(safety_frame, text="Require game window focus to fire",
                          variable=master.require_game_focus_var,
                          command=master._on_require_game_focus_changed).pack(anchor="w")
-        ttk.Label(safety_frame, foreground="gray", wraplength=320, justify="left",
+        ttk.Label(safety_frame, style=theme.HINT_LABEL_STYLE, wraplength=320, justify="left",
                   text="Off lets every rotation fire no matter what window is focused -- only turn "
                        "this off for testing against a target that never takes OS focus itself, or "
                        "if the focus check is unreliable on your setup.").pack(anchor="w", pady=(4, 0))
@@ -61,7 +58,7 @@ class SettingsWindow(tk.Toplevel):
             values=list(CONTROLLER_TYPE_LABELS.values()), state="readonly")
         controller_type_combo.pack(fill="x", pady=(2, 0))
         controller_type_combo.bind("<<ComboboxSelected>>", master._on_controller_type_changed)
-        ttk.Label(controller_frame, foreground="gray", wraplength=320, justify="left",
+        ttk.Label(controller_frame, style=theme.HINT_LABEL_STYLE, wraplength=320, justify="left",
                   text="Which labels/layout every controller button map (the step editor's \"Map "
                        "Controller Button\" and each hotkey row's \"Map...\") shows -- doesn't change "
                        "which controller is actually read.").pack(anchor="w", pady=(4, 0))
@@ -70,18 +67,12 @@ class SettingsWindow(tk.Toplevel):
                 controller_frame, text="Install ViGEmBus Driver...",
                 command=master._on_install_vigembus_clicked)
             self._vigembus_btn.pack(fill="x", pady=(8, 0))
-            ttk.Label(controller_frame, foreground="gray", wraplength=320, justify="left",
+            ttk.Label(controller_frame, style=theme.HINT_LABEL_STYLE, wraplength=320, justify="left",
                       text="Needed for a step to press a virtual controller button -- a "
                            "from-source run already installs this as a side effect of `pip install "
                            "-r requirements.txt`; this button covers the packaged .exe build, which "
                            "has no such install step of its own. Safe to click even if it's already "
                            "installed.").pack(anchor="w", pady=(4, 0))
-
-        appearance_frame = ttk.LabelFrame(container, text="Appearance", padding=8)
-        appearance_frame.pack(fill="x", pady=(8, 0))
-        self._theme_btn = ttk.Button(appearance_frame, command=master._toggle_theme)
-        self._theme_btn.pack(fill="x")
-        self.refresh_theme()
 
         window_frame = ttk.LabelFrame(container, text="Windows", padding=8)
         window_frame.pack(fill="x", pady=(8, 0))
@@ -128,7 +119,7 @@ class SettingsWindow(tk.Toplevel):
         updates_frame = ttk.LabelFrame(container, text="Updates", padding=8)
         updates_frame.pack(fill="x", pady=(8, 0))
         ttk.Label(updates_frame, text=f"Current version: {updater.current_version()}",
-                  foreground="gray").pack(anchor="w")
+                  style=theme.HINT_LABEL_STYLE).pack(anchor="w")
         self._update_btn = ttk.Button(
             updates_frame, text="Check for Updates...", command=self._master._on_check_for_updates_clicked)
         self._update_btn.pack(fill="x", pady=(4, 0))
@@ -140,7 +131,7 @@ class SettingsWindow(tk.Toplevel):
 
     def set_update_button_state(self, state: str, text: str):
         """Called from UpdaterMixin (poe2bot/gui/updater_ui.py) as a check/
-        download progresses -- kept as a method (like refresh_theme)
+        download progresses -- kept as a method
         rather than having that mixin reach into self._update_btn directly,
         since this window is created once and reused via deiconify(), so
         whatever's mid-flight when it's hidden needs a stable handle to
@@ -194,7 +185,7 @@ class SettingsWindow(tk.Toplevel):
         self._bot_toggle_unbind_btn = ttk.Button(
             row, text="Unbind", command=self._master._on_unbind_bot_toggle_hotkey_clicked)
         self._bot_toggle_unbind_btn.pack(side="left", padx=(4, 0))
-        ttk.Label(toggle_frame, foreground="gray", wraplength=320, justify="left",
+        ttk.Label(toggle_frame, style=theme.HINT_LABEL_STYLE, wraplength=320, justify="left",
                   text="Starts/stops the bot's own hotkey listening, same as the Start/Stop Bot "
                        "button -- and unlike every other hotkey, keeps working even while the bot "
                        "is stopped.").pack(anchor="w", pady=(4, 0))
@@ -236,7 +227,7 @@ class SettingsWindow(tk.Toplevel):
         self._screen_grab_unbind_btn = ttk.Button(
             row, text="Unbind", command=self._master._on_unbind_screen_grab_hotkey_clicked)
         self._screen_grab_unbind_btn.pack(side="left", padx=(4, 0))
-        ttk.Label(grab_frame, foreground="gray", wraplength=320, justify="left",
+        ttk.Label(grab_frame, style=theme.HINT_LABEL_STYLE, wraplength=320, justify="left",
                   text="Used when adding or recalibrating an Image or Pixel condition -- arms a "
                        "screen grab you can trigger from anywhere, instead of capturing immediately "
                        "when you click Add.").pack(anchor="w", pady=(4, 0))
@@ -281,11 +272,11 @@ class SettingsWindow(tk.Toplevel):
             row.pack(fill="x", pady=(0, 6))
             ttk.Label(row, text=label, width=22, anchor="w").pack(side="left")
             ttk.Entry(row, textvariable=var, width=20).pack(side="left")
-            ttk.Label(advanced, text=hint, foreground="gray").pack(anchor="w", pady=(0, 6))
+            ttk.Label(advanced, text=hint, style=theme.HINT_LABEL_STYLE).pack(anchor="w", pady=(0, 6))
 
         self._advanced_error_var = tk.StringVar(value="")
         self._advanced_error_label = ttk.Label(
-            advanced, textvariable=self._advanced_error_var, foreground="#ff5555", wraplength=320, justify="left")
+            advanced, textvariable=self._advanced_error_var, foreground=theme.DANGER_COLOR, wraplength=320, justify="left")
         # Not packed here -- only shown while there's an actual validation problem.
 
         ttk.Button(advanced, text="Save", command=self._on_save_advanced_clicked).pack(fill="x", pady=(4, 0))
@@ -333,19 +324,3 @@ class SettingsWindow(tk.Toplevel):
 
         self._master._on_advanced_settings_changed(process_name, panic_key, min_tap_ms, controller_index)
         messagebox.showinfo("Settings saved", "Advanced settings applied.", parent=self)
-
-    def refresh_theme(self):
-        """Reflects the *current* theme -- both the "Switch to .../Dark Mode"
-        button label and the plain tk.Canvas backing the scroll area (sv_ttk
-        never restyles plain tk widgets on its own, same idea as App's own
-        _sync_root_background) -- called once at construction and again from
-        App._toggle_theme() (this window is created once and reused via
-        deiconify(), so state baked in only at construction would go stale
-        after the first toggle)."""
-        other = "Light" if self._master._theme == "dark" else "Dark"
-        self._theme_btn.configure(text=f"Switch to {other} Mode")
-        bg = ttk.Style().lookup("TFrame", "background")
-        if bg:
-            self.configure(bg=bg)
-            if self._canvas is not None:
-                self._canvas.configure(bg=bg)

@@ -13,12 +13,10 @@ pip install -r requirements.txt
 `tkinter` ships with the standard python.org Windows installer — verify with
 `python -m tkinter` (should open a small test window). It is not a pip package.
 
-The app uses the [Sun Valley ttk theme](https://github.com/rdbende/Sun-Valley-ttk-theme)
-(`sv-ttk`) for a modern, Windows-11-like dark/light look, plus its own themed
-replacements for every confirm/error/input dialog so those match too. Open
-**Settings...** (bottom-right) and click **Switch to Light/Dark Mode** to
-switch — your choice is remembered across restarts. The Windows title bar
-itself doesn't switch color on its own; that's a Windows limitation, not a bug.
+The app uses a single dark theme in the style of PoE MultiTool (charcoal
+backgrounds with gold accents), plus its own themed replacements for every
+confirm/error/input dialog so those match too. The Windows title bar and menu
+bar keep the system's colors; that's a Windows limitation, not a bug.
 
 ## Running
 

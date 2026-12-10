@@ -239,7 +239,7 @@ class _FullscreenPickerOverlay(tk.Toplevel):
         winfo_screenwidth() (always just the primary monitor's), so the
         hint lands in the middle of whichever monitor setup this is."""
         cx = self._overlay_width // 2
-        text_id = self.canvas.create_text(cx, 24, text=hint_text, fill="white", font=self._HINT_FONT)
+        text_id = self.canvas.create_text(cx, 24, text=hint_text, fill=theme.ACCENT_COLOR, font=self._HINT_FONT)
         bbox = self.canvas.bbox(text_id)
         if bbox:
             pad = self._HINT_PAD
@@ -308,7 +308,7 @@ class RegionCaptureOverlay(_FullscreenPickerOverlay):
         self._start = (x_root, y_root)
         x_local, y_local = x_root - self.winfo_rootx(), y_root - self.winfo_rooty()
         self._rect_id = self.canvas.create_rectangle(
-            x_local, y_local, x_local, y_local, outline="red", width=2)
+            x_local, y_local, x_local, y_local, outline=theme.ACCENT_COLOR, width=2)
 
     def _on_drag(self, x_root, y_root):
         if self._start is None:

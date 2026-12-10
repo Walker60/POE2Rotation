@@ -1,238 +1,274 @@
-"""Central theming: ttk style names the rest of the GUI styles buttons with,
-persisted dark/light theme load/apply/toggle, and a shared heading font.
+"""Central theming: the app's one ttk theme, the style names the rest of the
+GUI uses, and the shared fonts.
 
-Dark mode is a from-scratch "dracula" ttk theme (built on the themable "clam"
-base -- see _ensure_dracula_theme), using the standard Dracula palette
-(https://draculatheme.com/contribute -- background #282a36, current-line
-#44475a, foreground #f8f8f2, comment #6272a4, purple #bd93f9, red #ff5555,
-etc.). Light mode stays the existing Sun Valley ttk theme (`sv-ttk`) --
-Dracula doesn't have a canonical light counterpart, so light mode is
-deliberately left alone rather than inventing one.
+The look matches PoE MultiTool's overlays: charcoal backgrounds, thin grey
+borders, light grey text and gold (#f2d27a) for headings, focus and selection.
+There is a single dark theme (no light mode). It is built on ttk's "clam"
+base, the stock theme that can be fully recoloured with plain
+Style().configure() calls.
 
-Both themes get the same two custom button styles layered on top:
-Accent.TButton (primary actions) and Danger.TButton (destructive ones).
-sv_ttk ships its own Accent.TButton already; dracula's is defined here.
-Danger.TButton doesn't exist natively in either, so this module registers it
-for both.
-
-Verified empirically (a live Tk session, not just read from source): a
-custom style registered via ttk.Style().configure(...) is scoped to whichever
-theme was active when it was registered -- switching themes and switching
-back does NOT restore it automatically. configure_custom_styles() must
-therefore run again after every theme change, not just once at startup.
-
-Also verified (empirically): sv_ttk's own color setup -- the thing that makes
-plain-tk widgets' ttk.Style().lookup("TFrame", "background") queries return
-real colors instead of '' -- lives in a Tcl proc (`configure_colors`) that
-sv_ttk binds to the <<ThemeChanged>> virtual event. In this Tk/sv_ttk build,
-neither Tk's own automatic firing of that event on a ttk theme switch, nor
-generating it manually, actually invokes that handler -- calling
-`configure_colors` directly is the one thing that reliably worked in
-testing, so apply_theme() does that after every sv_ttk.set_theme(...). The
-dracula theme below doesn't have this problem at all -- it configures "."/
-"TFrame" directly via the normal ttk Style API, which takes effect
-immediately with no separate "apply colors" step.
+Custom styles layered on top:
+  Accent.TButton  primary actions (gold text, like MultiTool's "Trade" button)
+  Danger.TButton  destructive actions (red text)
+  Hint.TLabel     muted grey hint/help text
+  Title.TLabel    gold section headings
+  Footer.TLabel   small muted text (the version label)
 """
+import sys
 import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import ttk
 
-import sv_ttk
+ACCENT_BUTTON_STYLE = "Accent.TButton"
+DANGER_BUTTON_STYLE = "Danger.TButton"
+HINT_LABEL_STYLE = "Hint.TLabel"
+TITLE_LABEL_STYLE = "Title.TLabel"
+FOOTER_LABEL_STYLE = "Footer.TLabel"
 
-ACCENT_BUTTON_STYLE = "Accent.TButton"   # built into sv_ttk; registered below for dracula
-DANGER_BUTTON_STYLE = "Danger.TButton"   # registered below for both
+APP_TITLE = "POE2 Rotation Bot"
+THEME_NAME = "multitool"
 
-DANGER_COLOR = "#ff5555"   # Dracula red -- used app-wide for error text/borders regardless of theme
-
-DRACULA = {
-    "bg": "#282a36",
-    "bg_alt": "#21222c",        # slightly darker -- input fields, popup listboxes
-    "current_line": "#44475a",  # selections, hovers, borders
-    "fg": "#f8f8f2",
-    "comment": "#6272a4",       # muted/disabled text
-    "cyan": "#8be9fd",
-    "green": "#50fa7b",
-    "orange": "#ffb86c",
-    "pink": "#ff79c6",
-    "purple": "#bd93f9",
-    "red": "#ff5555",
-    "yellow": "#f1fa8c",
+# PoE MultiTool's overlay palette (see MultiTool's tools/economy/ui.py).
+PALETTE = {
+    "bg": "#121418",          # window / frame background
+    "card": "#1a1d22",        # raised rows, headings
+    "menu": "#1c1f24",        # menus, buttons, popups
+    "field": "#101215",       # inputs
+    "grid": "#2c3139",        # hover, selection, light borders
+    "border": "#3a3f47",      # frame borders, scrollbar thumb
+    "field_border": "#343a43",
+    "control_border": "#4a515c",
+    "raised": "#2a2f37",      # accent button background
+    "text": "#e6e9ee",
+    "label": "#d9dde3",
+    "button_text": "#c9ced6",
+    "muted": "#8a8f98",
+    "gold": "#f2d27a",
+    "gold_dim": "#5a4f2a",
+    "gold_bg": "#1f1d17",
+    "green": "#6bd48a",
+    "red": "#e08a8a",
+    "amber": "#e0b04a",
+    "blue": "#7fb4ff",
 }
 
-_heading_font = None
-_dracula_built = False
+DANGER_COLOR = PALETTE["red"]    # error text and destructive buttons
+SUCCESS_COLOR = PALETTE["green"]
+MUTED_COLOR = PALETTE["muted"]
+ACCENT_COLOR = PALETTE["gold"]
 
-_FALLBACK_BG = "#1c1c1c"
-_FALLBACK_FG = "#fafafa"
-_FALLBACK_SELECT_BG = "#2f60d8"
-_FALLBACK_SELECT_FG = "#ffffff"
+_FONT_FAMILY = "Segoe UI" if sys.platform == "win32" else None
+
+_heading_font = None
+_title_font = None
+_footer_font = None
+_built = False
 
 
 def colors():
-    """(bg, fg, select_bg, select_fg), read live from the active ttk theme
-    with a fallback for anything not yet themed. Shared by any plain-tk
-    widget (tk.Toplevel/tk.Text/tk.PanedWindow) that sv_ttk/dracula never
-    restyle on their own -- e.g. poe2bot/gui/dialogs.py's themed message/
-    input dialogs and poe2bot/gui/activity_window.py's tk.Text panes."""
-    style = ttk.Style()
-    bg = style.lookup("TFrame", "background") or _FALLBACK_BG
-    fg = style.lookup("TLabel", "foreground") or _FALLBACK_FG
-    select_bg = style.lookup("Treeview", "background", ("selected",)) or _FALLBACK_SELECT_BG
-    select_fg = _FALLBACK_SELECT_FG
-    return bg, fg, select_bg, select_fg
+    """(bg, fg, select_bg, select_fg) for plain tk widgets (tk.Toplevel,
+    tk.Text, tk.PanedWindow, tk.Canvas) that ttk styles never reach."""
+    p = PALETTE
+    return p["bg"], p["label"], p["grid"], p["gold"]
+
+
+def _derived_font(root, size_delta=0, weight=None):
+    base = tkfont.nametofont("TkDefaultFont", root=root)
+    return tkfont.Font(
+        root=root, family=base.cget("family"), size=base.cget("size") + size_delta,
+        weight=weight or base.cget("weight"))
 
 
 def heading_font(root):
-    """A bold, +1pt variant of the platform default font, lazily created
-    (tkinter.font.Font needs a live Tk instance to attach to) and cached --
-    there's only ever one such font needed across the whole app."""
+    """Bold, +1pt default font: LabelFrame labels and collapsible section
+    titles. Created lazily (a Font needs a live Tk) and cached."""
     global _heading_font
     if _heading_font is None:
-        base = tkfont.nametofont("TkDefaultFont", root=root)
-        _heading_font = tkfont.Font(
-            root=root, family=base.cget("family"), size=base.cget("size") + 1, weight="bold")
+        _heading_font = _derived_font(root, 1, "bold")
     return _heading_font
 
 
-def _ensure_dracula_theme(style: ttk.Style) -> None:
-    """Registers the "dracula" ttk theme once (ttk.Style().theme_create
-    raises if called twice for the same name) -- built on "clam" since it's
-    the stock theme most amenable to full recoloring via plain .configure()
-    calls, unlike the OS-native themes. Every widget class this app actually
-    uses gets covered explicitly (TFrame/TLabel/TButton/TEntry/TCombobox/
-    TCheckbutton/TRadiobutton/TLabelframe/TScrollbar/TSeparator/Treeview) --
-    this app never uses TNotebook/TProgressbar/TScale/TPanedwindow, so those
-    are left at "clam"'s own (unthemed) defaults rather than styled blind."""
-    global _dracula_built
-    if _dracula_built:
+def title_font(root):
+    global _title_font
+    if _title_font is None:
+        _title_font = _derived_font(root, 3, "bold")
+    return _title_font
+
+
+def footer_font(root):
+    global _footer_font
+    if _footer_font is None:
+        _footer_font = _derived_font(root, -1)
+    return _footer_font
+
+
+def _apply_default_font(root) -> None:
+    """Segoe UI everywhere on Windows, MultiTool's font. Elsewhere the
+    platform default is kept."""
+    if _FONT_FAMILY is None:
         return
-    d = DRACULA
-    style.theme_create("dracula", parent="clam", settings={
+    for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont", "TkCaptionFont"):
+        try:
+            tkfont.nametofont(name, root=root).configure(family=_FONT_FAMILY)
+        except tk.TclError:
+            pass
+
+
+def _ensure_theme(style: ttk.Style) -> None:
+    """Registers the theme once (theme_create raises on a second call).
+    Covers every ttk widget class the app uses."""
+    global _built
+    if _built:
+        return
+    p = PALETTE
+    button_map = {
+        "background": [("disabled", p["bg"]), ("pressed", p["border"]), ("active", p["grid"])],
+        "foreground": [("disabled", p["muted"])],
+        "bordercolor": [("focus", p["gold_dim"])],
+    }
+    style.theme_create(THEME_NAME, parent="clam", settings={
         ".": {"configure": {
-            "background": d["bg"], "foreground": d["fg"],
-            "fieldbackground": d["bg_alt"], "troughcolor": d["bg"],
-            "bordercolor": d["current_line"], "lightcolor": d["bg"], "darkcolor": d["bg"],
-            "selectbackground": d["current_line"], "selectforeground": d["fg"],
-            "insertcolor": d["fg"], "focuscolor": d["purple"],
+            "background": p["bg"], "foreground": p["label"],
+            "fieldbackground": p["field"], "troughcolor": p["bg"],
+            "bordercolor": p["border"], "lightcolor": p["bg"], "darkcolor": p["bg"],
+            "selectbackground": p["grid"], "selectforeground": p["gold"],
+            "insertcolor": p["text"], "focuscolor": p["gold"],
         }},
-        "TFrame": {"configure": {"background": d["bg"]}},
-        "TLabel": {"configure": {"background": d["bg"], "foreground": d["fg"]}},
-        "TLabelframe": {"configure": {"background": d["bg"], "bordercolor": d["current_line"]}},
-        "TLabelframe.Label": {"configure": {"background": d["bg"], "foreground": d["fg"]}},
+        "TFrame": {"configure": {"background": p["bg"]}},
+        "TLabel": {"configure": {"background": p["bg"], "foreground": p["label"]}},
+        "TLabelframe": {"configure": {"background": p["bg"], "bordercolor": p["border"],
+                                      "lightcolor": p["bg"], "darkcolor": p["bg"]}},
+        "TLabelframe.Label": {"configure": {"background": p["bg"], "foreground": p["gold"]}},
         "TButton": {
-            "configure": {"background": d["current_line"], "foreground": d["fg"],
-                          "bordercolor": d["comment"], "borderwidth": 1, "padding": (10, 5), "relief": "solid"},
-            "map": {"background": [("disabled", d["bg_alt"]), ("pressed", "#383a4c"), ("active", "#565973")],
-                    "foreground": [("disabled", d["comment"])]},
+            "configure": {"background": p["menu"], "foreground": p["button_text"],
+                          "bordercolor": p["control_border"], "lightcolor": p["menu"],
+                          "darkcolor": p["menu"], "borderwidth": 1, "padding": (10, 4),
+                          "relief": "solid", "focuscolor": ""},
+            "map": button_map,
         },
         "Accent.TButton": {
-            "configure": {"background": d["purple"], "foreground": d["bg"],
-                          "bordercolor": d["comment"], "borderwidth": 1, "padding": (10, 5), "relief": "solid"},
-            "map": {"background": [("disabled", d["current_line"]), ("pressed", "#a67ef0"), ("active", "#cba6fb")],
-                    "foreground": [("disabled", d["comment"])]},
+            "configure": {"background": p["raised"], "foreground": p["gold"],
+                          "bordercolor": p["control_border"], "lightcolor": p["raised"],
+                          "darkcolor": p["raised"], "borderwidth": 1, "padding": (10, 4),
+                          "relief": "solid", "focuscolor": ""},
+            "map": {**button_map, "bordercolor": [("active", p["gold_dim"]), ("focus", p["gold_dim"])]},
         },
         "TEntry": {
-            "configure": {"fieldbackground": d["bg_alt"], "foreground": d["fg"],
-                          "insertcolor": d["fg"], "bordercolor": d["current_line"],
-                          "lightcolor": d["bg_alt"], "darkcolor": d["bg_alt"], "padding": 4},
-            "map": {"bordercolor": [("invalid", d["red"]), ("focus", d["purple"])],
-                    "fieldbackground": [("invalid", "#3a2530"), ("disabled", d["bg"])]},
+            "configure": {"fieldbackground": p["field"], "foreground": p["text"],
+                          "insertcolor": p["text"], "bordercolor": p["field_border"],
+                          "lightcolor": p["field"], "darkcolor": p["field"], "padding": 4},
+            "map": {"bordercolor": [("invalid", p["red"]), ("focus", p["gold"])],
+                    "lightcolor": [("focus", p["field"])],
+                    "fieldbackground": [("invalid", "#2a1a1a"), ("disabled", p["bg"])],
+                    "foreground": [("disabled", p["muted"])]},
         },
         "TCombobox": {
-            "configure": {"fieldbackground": d["bg_alt"], "background": d["current_line"],
-                          "foreground": d["fg"], "arrowcolor": d["fg"], "bordercolor": d["current_line"],
-                          "padding": 4},
-            "map": {"fieldbackground": [("readonly", d["bg_alt"]), ("disabled", d["bg"])],
-                    "background": [("active", "#565973")],
-                    "bordercolor": [("focus", d["purple"])]},
+            "configure": {"fieldbackground": p["field"], "background": p["menu"],
+                          "foreground": p["text"], "arrowcolor": p["button_text"],
+                          "bordercolor": p["field_border"], "lightcolor": p["field"],
+                          "darkcolor": p["field"], "padding": 4,
+                          "selectbackground": p["field"], "selectforeground": p["text"]},
+            "map": {"fieldbackground": [("readonly", p["field"]), ("disabled", p["bg"])],
+                    "background": [("active", p["grid"])],
+                    "foreground": [("disabled", p["muted"])],
+                    "arrowcolor": [("active", p["gold"])],
+                    "bordercolor": [("focus", p["gold"])]},
         },
         "TCheckbutton": {
-            "configure": {"background": d["bg"], "foreground": d["fg"], "focuscolor": "",
-                          "indicatorcolor": d["current_line"], "indicatormargin": (0, 2, 8, 2)},
-            "map": {"indicatorcolor": [("selected", d["purple"])]},
+            "configure": {"background": p["bg"], "foreground": p["label"], "focuscolor": "",
+                          "indicatorbackground": p["field"], "indicatorforeground": p["bg"],
+                          "indicatorcolor": p["field"], "upperbordercolor": p["control_border"],
+                          "lowerbordercolor": p["control_border"], "indicatormargin": (0, 2, 8, 2)},
+            "map": {"indicatorcolor": [("selected", p["gold"])],
+                    "indicatorbackground": [("selected", p["gold"])],
+                    "foreground": [("disabled", p["muted"])],
+                    "background": [("active", p["bg"])]},
         },
         "TRadiobutton": {
-            "configure": {"background": d["bg"], "foreground": d["fg"], "focuscolor": "",
-                          "indicatorcolor": d["current_line"], "indicatormargin": (0, 2, 8, 2)},
-            "map": {"indicatorcolor": [("selected", d["purple"])]},
+            "configure": {"background": p["bg"], "foreground": p["label"], "focuscolor": "",
+                          "indicatorbackground": p["field"], "indicatorforeground": p["bg"],
+                          "indicatorcolor": p["field"], "upperbordercolor": p["control_border"],
+                          "lowerbordercolor": p["control_border"], "indicatormargin": (0, 2, 8, 2)},
+            "map": {"indicatorcolor": [("selected", p["gold"])],
+                    "indicatorbackground": [("selected", p["gold"])],
+                    "foreground": [("disabled", p["muted"])],
+                    "background": [("active", p["bg"])]},
         },
         "TScrollbar": {
-            "configure": {"background": d["current_line"], "troughcolor": d["bg"],
-                          "bordercolor": d["bg"], "arrowcolor": d["fg"], "relief": "flat"},
-            "map": {"background": [("active", "#565973")]},
+            "configure": {"background": p["border"], "troughcolor": p["bg"],
+                          "bordercolor": p["bg"], "lightcolor": p["border"], "darkcolor": p["border"],
+                          "arrowcolor": p["muted"], "relief": "flat", "arrowsize": 12},
+            "map": {"background": [("active", p["control_border"])]},
         },
-        "TSeparator": {"configure": {"background": d["current_line"]}},
+        "TSeparator": {"configure": {"background": p["grid"]}},
+        "TProgressbar": {"configure": {"background": p["gold"], "troughcolor": p["field"],
+                                       "bordercolor": p["field_border"], "lightcolor": p["gold"],
+                                       "darkcolor": p["gold"], "thickness": 8}},
         "Treeview": {
-            "configure": {"background": d["bg"], "fieldbackground": d["bg"], "foreground": d["fg"],
-                          "bordercolor": d["current_line"], "rowheight": 22},
-            "map": {"background": [("selected", d["current_line"])],
-                    "foreground": [("selected", d["fg"])]},
+            "configure": {"background": p["bg"], "fieldbackground": p["bg"], "foreground": p["label"],
+                          "bordercolor": p["grid"], "lightcolor": p["bg"], "darkcolor": p["bg"],
+                          "rowheight": 24},
+            "map": {"background": [("selected", p["grid"])],
+                    "foreground": [("selected", p["gold"])]},
         },
         "Treeview.Heading": {
-            "configure": {"background": d["current_line"], "foreground": d["fg"],
+            "configure": {"background": p["card"], "foreground": p["muted"],
+                          "bordercolor": p["grid"], "lightcolor": p["card"], "darkcolor": p["card"],
                           "relief": "flat", "padding": (6, 4)},
-            "map": {"background": [("active", "#565973")]},
+            "map": {"background": [("active", p["grid"])], "foreground": [("active", p["gold"])]},
         },
     })
-    _dracula_built = True
+    _built = True
 
 
-def _configure_combobox_popup_colors(root) -> None:
-    """A ttk.Combobox's dropdown list isn't a ttk widget at all -- it's a
-    raw Tk Listbox Tk builds internally -- so it can't be styled through
-    ttk.Style(); the classic `option add` database is the only way to color
-    it. Idempotent (option add just overwrites), so safe to call every time
-    dark mode is (re-)applied."""
-    d = DRACULA
-    root.option_add("*TCombobox*Listbox.background", d["bg_alt"])
-    root.option_add("*TCombobox*Listbox.foreground", d["fg"])
-    root.option_add("*TCombobox*Listbox.selectBackground", d["current_line"])
-    root.option_add("*TCombobox*Listbox.selectForeground", d["fg"])
+def _configure_option_db(root) -> None:
+    """Colours for plain-Tk pieces ttk.Style can't reach: the Combobox
+    dropdown (an internal tk.Listbox) and every tk.Menu (right-click menus,
+    and the menubar where the platform lets Tk colour it)."""
+    p = PALETTE
+    root.option_add("*TCombobox*Listbox.background", p["menu"])
+    root.option_add("*TCombobox*Listbox.foreground", p["label"])
+    root.option_add("*TCombobox*Listbox.selectBackground", p["grid"])
+    root.option_add("*TCombobox*Listbox.selectForeground", p["gold"])
+    root.option_add("*TCombobox*Listbox.borderWidth", 0)
+    root.option_add("*Menu.background", p["menu"])
+    root.option_add("*Menu.foreground", p["label"])
+    root.option_add("*Menu.activeBackground", p["grid"])
+    root.option_add("*Menu.activeForeground", p["gold"])
+    root.option_add("*Menu.disabledForeground", p["muted"])
+    root.option_add("*Menu.borderWidth", 1)
+    root.option_add("*Menu.activeBorderWidth", 0)
+    root.option_add("*Menu.relief", "flat")
 
 
-def configure_custom_styles(root=None) -> None:
-    """(Re-)registers every custom style this app defines against whichever
-    ttk theme is currently active. Must be called once right after the
-    first apply_theme(...) and again after every subsequent one -- see
-    module docstring. `root` is optional only so this can be called before
-    any window exists (it just skips the heading-font tweak in that case);
-    every real call site has one."""
-    style = ttk.Style()
-    disabled_fg = style.lookup("TButton", "foreground", ("disabled",)) or "#888888"
-    style.configure(DANGER_BUTTON_STYLE, foreground=DANGER_COLOR)
-    style.map(DANGER_BUTTON_STYLE, foreground=[("disabled", disabled_fg)])
-    if root is not None:
-        style.configure("TLabelframe.Label", font=heading_font(root))
+def menu_colors() -> dict:
+    """Keyword arguments for a tk.Menu, for callers that colour one
+    explicitly rather than relying on the option database."""
+    p = PALETTE
+    return {"bg": p["menu"], "fg": p["label"], "activebackground": p["grid"],
+            "activeforeground": p["gold"], "disabledforeground": p["muted"],
+            "bd": 1, "activeborderwidth": 0, "relief": "flat"}
 
 
-def _refresh_sv_ttk_colors(root) -> None:
-    """Directly invokes sv_ttk's own <<ThemeChanged>>-bound color setup --
-    see module docstring for why this is necessary instead of just firing
-    that event. Only relevant for light mode (sv_ttk) -- the dracula theme
-    configures its own colors directly and needs no such workaround. Falls
-    back to (harmlessly) firing the event anyway if a future sv_ttk version
-    renames/removes this internal proc, in case a different Tk build
-    handles it correctly."""
-    try:
-        root.tk.call("configure_colors")
-    except tk.TclError:
-        root.event_generate("<<ThemeChanged>>", when="now")
-
-
-def apply_theme(theme_name: str, root) -> None:
-    """Dark mode -> the from-scratch "dracula" ttk theme; light mode -> the
-    existing Sun Valley ttk theme. Either way, (re-)applies this app's own
-    custom styles (Accent/Danger button styles, heading font) on top."""
+def configure_custom_styles(root) -> None:
     style = ttk.Style(root)
-    if theme_name == "dark":
-        _ensure_dracula_theme(style)
-        style.theme_use("dracula")
-        _configure_combobox_popup_colors(root)
-    else:
-        sv_ttk.set_theme(theme_name)
-        _refresh_sv_ttk_colors(root)
+    p = PALETTE
+    style.configure(DANGER_BUTTON_STYLE, foreground=DANGER_COLOR)
+    style.map(DANGER_BUTTON_STYLE, foreground=[("disabled", p["muted"])])
+    style.configure(ACCENT_BUTTON_STYLE, font=heading_font(root))
+    style.configure("TLabelframe.Label", font=heading_font(root))
+    style.configure(HINT_LABEL_STYLE, foreground=p["muted"])
+    style.configure(TITLE_LABEL_STYLE, foreground=p["gold"], font=title_font(root))
+    style.configure(FOOTER_LABEL_STYLE, foreground=p["muted"], font=footer_font(root))
+
+
+def apply_theme(root) -> None:
+    """Applies the app's theme. Call once, right after the root window is
+    created and before any widget is built."""
+    _apply_default_font(root)
+    style = ttk.Style(root)
+    _ensure_theme(style)
+    style.theme_use(THEME_NAME)
+    _configure_option_db(root)
     configure_custom_styles(root)
-
-
-def toggle_theme(current_theme: str) -> str:
-    return "light" if current_theme == "dark" else "dark"
+    root.configure(bg=PALETTE["bg"])
