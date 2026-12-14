@@ -28,6 +28,8 @@ _DEFAULT_STATE = {
     "screen_grab_hotkey": None,
     # None = no Start/Stop Hotkey.
     "bot_toggle_hotkey": None,
+    # None = find Client.txt beside the running game (see zone_watcher.py).
+    "client_log_path": None,
     # Activity overlay: geometry "WxH+X+Y" (None = default top-right), opacity,
     # and click-through (Windows only).
     "overlay_geometry": None,
@@ -84,6 +86,9 @@ def load_state() -> dict:
     bot_toggle_hotkey = data.get("bot_toggle_hotkey")
     if not isinstance(bot_toggle_hotkey, str) or not bot_toggle_hotkey.strip():
         bot_toggle_hotkey = None
+    client_log_path = data.get("client_log_path")
+    if not isinstance(client_log_path, str) or not client_log_path.strip():
+        client_log_path = None
     overlay_geometry = data.get("overlay_geometry")
     if not isinstance(overlay_geometry, str) or not _GEOMETRY_RE.match(overlay_geometry):
         overlay_geometry = None
@@ -102,14 +107,15 @@ def load_state() -> dict:
         "game_process_name": game_process_name, "panic_key": panic_key,
         "controller_min_tap_ms": controller_min_tap_ms, "controller_index": controller_index,
         "require_game_focus": require_game_focus, "screen_grab_hotkey": screen_grab_hotkey,
-        "bot_toggle_hotkey": bot_toggle_hotkey,
+        "bot_toggle_hotkey": bot_toggle_hotkey, "client_log_path": client_log_path,
     }
 
 
 def save_state(active_folder, active_device: str, controller_type: str, theme: str, game_process_name=None,
                 panic_key=None, controller_min_tap_ms=None, controller_index=None,
                 require_game_focus=None, screen_grab_hotkey=None, bot_toggle_hotkey=None,
-                overlay_geometry=None, overlay_opacity=0.85, overlay_click_through=False) -> None:
+                overlay_geometry=None, overlay_opacity=0.85, overlay_click_through=False,
+                client_log_path=None) -> None:
     tmp_path = STATE_PATH + ".tmp"
     with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump({
@@ -121,6 +127,7 @@ def save_state(active_folder, active_device: str, controller_type: str, theme: s
             "bot_toggle_hotkey": bot_toggle_hotkey,
             "overlay_geometry": overlay_geometry, "overlay_opacity": overlay_opacity,
             "overlay_click_through": overlay_click_through,
+            "client_log_path": client_log_path,
         }, f, indent=2)
         f.flush()
         os.fsync(f.fileno())

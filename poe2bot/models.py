@@ -8,6 +8,7 @@ from poe2bot import controller, hotkeys, templates
 
 VALID_MODES = ("once", "loop")
 VALID_PAUSE_MODES = ("duration", "toggle")
+VALID_TRIGGER_MODES = ("hotkey", "zone")  # see Rotation.trigger_mode
 VALID_CONDITION_MATCH_TYPES = ("image", "pixel", "timer")  # a Condition can also be a pure time gate
 VALID_CONDITION_ACTIONS = ("fire", "block", "hold")   # see Condition.action
 VALID_SEARCH_MODES = ("exact", "area")
@@ -265,6 +266,8 @@ class Rotation:
     name: str
     mode: str = "once"
     enabled: bool = True   # False = none of this rotation's hotkeys are bound, freeing them for others
+    trigger_mode: str = "hotkey"   # "hotkey" = start on `hotkey`; "zone" = start on entering a zone and
+                                    # stop on entering a town/hideout (hotkey unbound). See zone_watcher.py.
     hotkey: Optional[str] = None
     alt_hotkey: Optional[str] = None       # the inactive device's hotkey; swapped by the Active Device toggle
     cancel_key: Optional[str] = None   # e.g. the dodge key; stops this rotation
@@ -285,6 +288,7 @@ class Rotation:
             "name": self.name,
             "mode": self.mode,
             "enabled": self.enabled,
+            "trigger_mode": self.trigger_mode,
             "hotkey": self.hotkey,
             "alt_hotkey": self.alt_hotkey,
             "cancel_key": self.cancel_key,
@@ -305,6 +309,7 @@ class Rotation:
             name=data["name"],
             mode=data.get("mode", "once"),
             enabled=bool(data.get("enabled", True)),
+            trigger_mode=data.get("trigger_mode", "hotkey"),
             hotkey=data.get("hotkey"),
             alt_hotkey=data.get("alt_hotkey"),
             cancel_key=data.get("cancel_key"),
@@ -373,11 +378,16 @@ def validate_rotation(rotation: Rotation) -> List[str]:
     if rotation.mode not in VALID_MODES:
         problems.append(f"Mode must be one of {VALID_MODES}, got '{rotation.mode}'.")
 
-    if rotation.cancel_key and rotation.cancel_key == rotation.hotkey:
+    if rotation.trigger_mode not in VALID_TRIGGER_MODES:
+        problems.append(f"Trigger must be one of {VALID_TRIGGER_MODES}, got '{rotation.trigger_mode}'.")
+    # In zone mode the trigger hotkey is never bound, so it can't collide.
+    trigger_hotkey = rotation.hotkey if rotation.trigger_mode != "zone" else None
+
+    if rotation.cancel_key and rotation.cancel_key == trigger_hotkey:
         problems.append("Cancel key cannot be the same as this rotation's own trigger hotkey.")
 
     if rotation.reset_key:
-        if rotation.reset_key == rotation.hotkey:
+        if rotation.reset_key == trigger_hotkey:
             problems.append("Reset key cannot be the same as this rotation's own trigger hotkey.")
         if rotation.reset_key == rotation.cancel_key:
             problems.append("Reset key cannot be the same as this rotation's own cancel key.")
@@ -385,7 +395,7 @@ def validate_rotation(rotation: Rotation) -> List[str]:
         problems.append("Reset delay cannot be negative.")
 
     if rotation.pause_key:
-        if rotation.pause_key == rotation.hotkey:
+        if rotation.pause_key == trigger_hotkey:
             problems.append("Pause key cannot be the same as this rotation's own trigger hotkey.")
         if rotation.pause_key == rotation.cancel_key:
             problems.append("Pause key cannot be the same as this rotation's own cancel key.")

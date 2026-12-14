@@ -540,6 +540,14 @@ class RotationManager:
             runner.stop()
         # running + "once": ignore. (HotkeyManager filters OS key-repeat.)
 
+    def start(self, name: str):
+        """Start `name` if idle; never stops it (for zone triggers). There is
+        no key to hold, so a "once" rotation runs a single pass."""
+        runner = self._runners.get(name)
+        if runner is not None and not runner.is_running:
+            runner.start()
+            runner.end_hold()
+
     def trigger_released(self, name: str):
         """Trigger key released: a held "once" rotation stops after its current
         pass. See RotationRunner.end_hold."""

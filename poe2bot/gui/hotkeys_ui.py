@@ -28,7 +28,10 @@ class HotkeysMixin:
         for spec in self._KEY_BIND_SPECS.values():
             getattr(self, spec["button_attr"]).config(state=state)
             getattr(self, spec["map_button_attr"]).config(state=state)
+        self.unbind_hotkey_btn.config(state=state)
         self.capture_step_mouse_btn.config(state=state)
+        if enabled:
+            self._refresh_trigger_mode_widgets()  # keep the Hotkey row greyed out in zone mode
 
     def _on_bind_hotkey_clicked(self):
         self._on_bind_key_clicked("hotkey")

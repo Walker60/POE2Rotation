@@ -102,7 +102,8 @@ class AutosaveMixin:
             or old_rotation.name != rotation.name
             or old_rotation.folder != rotation.folder
             or old_rotation.enabled != rotation.enabled
-            or old_rotation.hotkey != rotation.hotkey)
+            or old_rotation.hotkey != rotation.hotkey
+            or old_rotation.trigger_mode != rotation.trigger_mode)
 
         try:
             self._write_rotation_to_disk(rotation, old_rotation)
@@ -114,7 +115,7 @@ class AutosaveMixin:
                 if old_rotation is not None and old_rotation.name != rotation.name:
                     self.hotkey_manager.unbind(rotation.name)
                 if old_rotation is not None:
-                    self.hotkey_manager.rebind(old_rotation.hotkey, old_rotation.name)
+                    self.hotkey_manager.rebind(self._live_trigger_hotkey(old_rotation), old_rotation.name)
             self._show_rotation_form_error(f"Could not save to disk: {e}")
             return False
         self._sync_rotation_hotkeys(rotation, hotkeys_should_be_live)
@@ -147,6 +148,7 @@ class AutosaveMixin:
             name=name,
             mode=self.mode_var.get(),
             enabled=self.rotation_enabled_var.get(),
+            trigger_mode=self.trigger_mode_var.get(),
             hotkey=self.pending_hotkey,
             alt_hotkey=alt_hotkey,
             cancel_key=self.pending_cancel_key,
@@ -182,6 +184,8 @@ class AutosaveMixin:
                         f"'{rotation.name}' would save to the same file as existing rotation '{other_name}' "
                         f"(both simplify to the same filename) -- choose a more distinct name.")
                     break
+        if rotation.trigger_mode == "zone":
+            return problems  # the trigger hotkeys aren't bound, so can't clash with the panic key
         if rotation.hotkey and rotation.hotkey == self.hotkey_manager.panic_key:
             problems.append(f"'{display_name(rotation.hotkey)}' is reserved as the panic/stop-all key.")
         if rotation.alt_hotkey and rotation.alt_hotkey == self.hotkey_manager.panic_key:
@@ -193,7 +197,7 @@ class AutosaveMixin:
         HotkeyManager rejects it; a defensive guard, as save problems are
         checked first."""
         try:
-            self.hotkey_manager.rebind(rotation.hotkey, rotation.name)
+            self.hotkey_manager.rebind(self._live_trigger_hotkey(rotation), rotation.name)
             return True
         except ValueError as e:
             self._show_rotation_form_error(str(e))

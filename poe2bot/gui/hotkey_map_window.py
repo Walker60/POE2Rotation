@@ -55,8 +55,11 @@ class HotkeyMapWindow(tk.Toplevel):
         self.tree.delete(*self.tree.get_children())
         rotations = self._master.rotations
         key_counts = {}
+        def trigger(rotation):
+            return None if rotation.trigger_mode == "zone" else rotation.hotkey  # zone mode binds no hotkey
+
         for rotation in rotations.values():
-            for key in (rotation.hotkey, rotation.cancel_key, rotation.reset_key, rotation.pause_key):
+            for key in (trigger(rotation), rotation.cancel_key, rotation.reset_key, rotation.pause_key):
                 if key:
                     key_counts[key] = key_counts.get(key, 0) + 1
 
@@ -68,12 +71,13 @@ class HotkeyMapWindow(tk.Toplevel):
 
         for name in sorted(rotations, key=lambda n: (rotations[n].folder.lower(), n.lower())):
             rotation = rotations[name]
-            keys = (rotation.hotkey, rotation.cancel_key, rotation.reset_key, rotation.pause_key)
+            keys = (trigger(rotation), rotation.cancel_key, rotation.reset_key, rotation.pause_key)
             has_conflict = any(key_counts.get(k, 0) > 1 for k in keys if k)
             tags = tuple(t for t in ("key_conflict" if has_conflict else None,
                                       "rotation_disabled" if not rotation.enabled else None) if t)
             self.tree.insert(
                 "", tk.END, iid=name, text=name,
-                values=(rotation.folder or "(ungrouped)", cell(rotation.hotkey), cell(rotation.cancel_key),
+                values=(rotation.folder or "(ungrouped)",
+                        "On zone entry" if rotation.trigger_mode == "zone" else cell(rotation.hotkey), cell(rotation.cancel_key),
                         cell(rotation.reset_key), cell(rotation.pause_key)),
                 tags=tags)

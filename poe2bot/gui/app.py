@@ -10,6 +10,7 @@ from tkinter import ttk
 import keyboard
 
 from poe2bot import app_state, config, controller, storage, updater
+from poe2bot.zone_watcher import ZoneWatcher
 from poe2bot.controller_input import peek_controller_reader
 from poe2bot.executor import RotationManager, STATUS_RUNNING
 from poe2bot.focus import reset_process_cache
@@ -86,6 +87,7 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         # For these two hotkeys None just means "not configured"; there is no config default.
         self.screen_grab_hotkey = state["screen_grab_hotkey"]
         self.bot_toggle_hotkey = state["bot_toggle_hotkey"]
+        self.client_log_path = state["client_log_path"]  # None = auto-detect
         self.overlay_geometry = state["overlay_geometry"]
         self.overlay_opacity_var = tk.DoubleVar(value=state["overlay_opacity"])
         self.overlay_click_through_var = tk.BooleanVar(value=state["overlay_click_through"])
@@ -109,6 +111,13 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
             bot_toggle_hotkey=self.bot_toggle_hotkey,
             on_bot_toggle=lambda: self.status_queue.put(("__bot_toggle_fired__", None)))
         self.bot_enabled = True
+        # Last area seen in Client.txt and whether it's a town/hideout; None until
+        # the first one is read. Drives rotations with trigger_mode "zone".
+        self.current_area = None
+        self.current_area_is_safe = True
+        self.zone_watcher = ZoneWatcher(
+            lambda area, safe: self.status_queue.put(("__zone_changed__", (area, safe))),
+            override_path=self.client_log_path)
 
         self.active_folder = state["active_folder"]  # None = "(All Folders)" -- no scoping restriction
         self.active_device = state["active_device"]  # "keyboard" or "controller"
@@ -177,6 +186,7 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         geometry.size_window_to_contents(self)
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.zone_watcher.start()  # after the rotations load, so the first event finds them
         self.after(200, self._poll_status_queue)
 
     # ---- startup -----------------------------------------------------
@@ -189,7 +199,8 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
             self.game_process_name, self.panic_key,
             self.controller_min_tap_ms, self.controller_index, self.require_game_focus,
             self.screen_grab_hotkey, self.bot_toggle_hotkey,
-            self.overlay_geometry, round(self.overlay_opacity_var.get(), 2), self.overlay_click_through_var.get())
+            self.overlay_geometry, round(self.overlay_opacity_var.get(), 2), self.overlay_click_through_var.get(),
+            self.client_log_path)
 
     def _load_rotations_from_disk(self) -> bool:
         """Loads every rotation file into self.rotations. Returns whether any
@@ -224,13 +235,21 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
                 prefixes.add("/".join(parts[:i]))
         return sorted(prefixes)
 
+    @staticmethod
+    def _live_trigger_hotkey(rotation: Rotation):
+        """The key that should start `rotation`: its hotkey, or None in zone
+        mode, where entering a zone starts it instead (the saved hotkey is
+        kept for switching back)."""
+        return None if rotation.trigger_mode == "zone" else rotation.hotkey
+
     def _bind_rotation_hotkeys(self, rotation: Rotation):
         """Registers rotation's saved hotkey/cancel/reset/pause keys with
         HotkeyManager. bind(None, ...) would leak a never-matching keyboard
         hook, so the trigger key must be guarded."""
-        if rotation.hotkey:
+        trigger_hotkey = self._live_trigger_hotkey(rotation)
+        if trigger_hotkey:
             try:
-                self.hotkey_manager.bind(rotation.hotkey, rotation.name)
+                self.hotkey_manager.bind(trigger_hotkey, rotation.name)
             except ValueError as e:
                 messagebox.showwarning("Hotkey conflict", str(e))
         if rotation.cancel_key:
@@ -379,7 +398,8 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         self._persist_app_state()
 
     def _on_advanced_settings_changed(self, game_process_name: str, panic_key: str,
-                                       controller_min_tap_ms: int, controller_index: int):
+                                       controller_min_tap_ms: int, controller_index: int,
+                                       client_log_path=None):
         """Applies and persists the Advanced settings, already validated by
         SettingsWindow. All take effect live."""
         if panic_key != self.panic_key:
@@ -404,6 +424,10 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         if controller_min_tap_ms != self.controller_min_tap_ms:
             self.controller_min_tap_ms = controller_min_tap_ms
             config.CONTROLLER_MIN_TAP_MS = controller_min_tap_ms
+
+        if client_log_path != self.client_log_path:
+            self.client_log_path = client_log_path
+            self.zone_watcher.set_path(client_log_path)
 
         if controller_index != self.controller_index:
             self.controller_index = controller_index
@@ -589,6 +613,19 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         self.pause_key_label_var = tk.StringVar(value="(unbound)")
         self.hotkeys_section = CollapsibleSection(scroll_body, title="Hotkeys", padding=6)
         self.hotkeys_section.pack(fill="x", pady=(6, 4))
+        trigger_row = ttk.Frame(self.hotkeys_section.body)
+        trigger_row.pack(fill="x", pady=(0, 4))
+        ttk.Label(trigger_row, text="Start on:").pack(side="left", padx=(0, 8))
+        self.trigger_mode_var = tk.StringVar(value="hotkey")
+        ttk.Radiobutton(trigger_row, text="Hotkey", variable=self.trigger_mode_var,
+                         value="hotkey").pack(side="left", padx=(0, 12))
+        ttk.Radiobutton(trigger_row, text="Entering a zone", variable=self.trigger_mode_var,
+                         value="zone").pack(side="left")
+        self._autosave_on_change(self.trigger_mode_var)
+        self.trigger_mode_var.trace_add("write", lambda *_a: self._refresh_trigger_mode_widgets())
+        self.trigger_mode_hint_var = tk.StringVar(value="")
+        ttk.Label(trigger_row, textvariable=self.trigger_mode_hint_var,
+                  style=theme.HINT_LABEL_STYLE).pack(side="left", padx=(12, 0))
         keys_frame = ttk.Frame(self.hotkeys_section.body)
         keys_frame.pack(fill="x")
         key_bind_rows = (
@@ -615,8 +652,11 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
                                   command=lambda k=kind: self._on_map_key_clicked(k))
             map_btn.grid(row=row_i, column=3, padx=(0, 2), pady=4)
             setattr(self, spec["map_button_attr"], map_btn)
-            ttk.Button(keys_frame, text="Unbind", style=theme.DANGER_BUTTON_STYLE,
-                       command=unbind_cmd).grid(row=row_i, column=4, padx=(0, 0), pady=4, sticky="w")
+            unbind_btn = ttk.Button(keys_frame, text="Unbind", style=theme.DANGER_BUTTON_STYLE,
+                                     command=unbind_cmd)
+            unbind_btn.grid(row=row_i, column=4, padx=(0, 0), pady=4, sticky="w")
+            if kind == "hotkey":
+                self.unbind_hotkey_btn = unbind_btn
         ttk.Label(keys_frame,
                   text="Cancel = e.g. your dodge key, stops instantly. Reset restarts from step 1. "
                        "Pause freezes in place.",
@@ -643,6 +683,15 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         self._autosave_on_change(self.pause_duration_var)
         ttk.Label(pause_mode_row, text="freezes this rotation in place, resuming the same step",
                   style=theme.HINT_LABEL_STYLE).pack(side="left", padx=(8, 0))
+
+    def _refresh_trigger_mode_widgets(self):
+        """In zone mode the Hotkey row does nothing, so grey it out."""
+        zone = self.trigger_mode_var.get() == "zone"
+        self.trigger_mode_hint_var.set(
+            "starts when you enter a zone, stops in a town or hideout" if zone else "")
+        state = "disabled" if zone else "normal"
+        for btn in (self.bind_hotkey_btn, self.map_hotkey_btn, self.unbind_hotkey_btn):
+            btn.config(state=state)
 
     def _build_steps_tree(self, scroll_body: ttk.Frame):
         """The steps tree with its scrollbar and selection/drag/copy-paste bindings."""
@@ -969,6 +1018,36 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
             self.bot_enabled = True
             self.toggle_btn.config(text="Stop Bot", style="TButton")
             self.status_var.set("Bot running. Hotkeys are live.")
+            if self.current_area is not None and not self.current_area_is_safe:
+                self._start_zone_rotations()
+
+    # ---- zone triggers --------------------------------------------------------
+
+    def _zone_triggered_rotations(self):
+        return [r for r in self.rotations.values()
+                if r.trigger_mode == "zone" and self._rotation_hotkeys_should_be_live(r)]
+
+    def _start_zone_rotations(self):
+        for rotation in self._zone_triggered_rotations():
+            self.rotation_manager.start(rotation.name)
+
+    def _on_zone_changed(self, payload):
+        """Client.txt logged a new area (see ZoneWatcher). Starts zone-mode
+        rotations in a combat zone; stops them in a town or hideout."""
+        area, is_safe = payload
+        self.current_area, self.current_area_is_safe = area, is_safe
+        if not self.bot_enabled:
+            return
+        rotations = self._zone_triggered_rotations()
+        for rotation in rotations:
+            if is_safe:
+                self.rotation_manager.cancel(rotation.name)
+            else:
+                self.rotation_manager.start(rotation.name)
+        if rotations:
+            where = "town/hideout" if is_safe else "zone"
+            self.status_var.set(f"Entered {where} '{area}': "
+                                f"{'stopped' if is_safe else 'started'} zone-triggered rotations.")
 
     def _on_bot_toggle_hotkey_pressed(self, _payload):
         """Start/Stop Hotkey pressed (relayed via the status queue). It is wired
@@ -1160,6 +1239,8 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         # Start/Stop Hotkey -- see "global start/stop" above.
         "__bot_toggle_fired__": "_on_bot_toggle_hotkey_pressed",
         "__bot_toggle_bind_captured__": "_on_bot_toggle_hotkey_bind_captured",
+        # ZoneWatcher -- see "zone triggers" above.
+        "__zone_changed__": "_on_zone_changed",
         # UpdaterMixin.
         "__update_check_failed__": "_on_update_check_failed",
         "__update_check_done__": "_on_update_check_done",
@@ -1222,6 +1303,7 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
             # Never let a failed final save (disk full, file locked) make the
             # window impossible to close.
             log.exception("final autosave on close failed")
+        self.zone_watcher.stop()
         self.rotation_manager.stop_all()
         self.rotation_manager.join_all()  # let any mid-hold runner release its key before exit
         keyboard.unhook_all()

@@ -62,7 +62,9 @@ class RotationListMixin:
             rotation = self.rotations[name]
             parent_id = ensure_folder_node(rotation.folder)
             shared_suffix = ""
-            if rotation.hotkey and len(self.hotkey_manager.bound_to(rotation.hotkey)) > 1:
+            if rotation.trigger_mode == "zone":
+                shared_suffix = " (on zone entry)"
+            elif rotation.hotkey and len(self.hotkey_manager.bound_to(rotation.hotkey)) > 1:
                 shared_suffix = f" (shared {display_name(rotation.hotkey)})"
             status = self.rotation_manager.status(name)
             status_text = STATUS_LABELS.get(status, "").strip(" ()").capitalize()
@@ -307,6 +309,7 @@ class RotationListMixin:
             self.folder_var.set(rotation.folder)
             self.mode_var.set(rotation.mode)
             self.rotation_enabled_var.set(rotation.enabled)
+            self.trigger_mode_var.set(rotation.trigger_mode)
             self.hotkey_label_var.set(display_name(rotation.hotkey))
             self.cancel_key_label_var.set(display_name(rotation.cancel_key))
             self.reset_key_label_var.set(display_name(rotation.reset_key))
@@ -379,6 +382,7 @@ class RotationListMixin:
         duplicate = Rotation(
             name=self._unique_rotation_name(f"{original.name} (copy)"),
             mode=original.mode,
+            trigger_mode=original.trigger_mode,
             enabled=original.enabled,  # a copy of a disabled rotation must not go live on its own
             hotkey=None,  # can't share the original's hotkey -- bind a new one before saving
             alt_hotkey=None,

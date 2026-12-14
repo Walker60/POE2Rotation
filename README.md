@@ -1015,6 +1015,21 @@ menu item is disabled whenever there's nothing to restore.
 8. **Stop Bot** stops any running rotation and disables all hotkeys (including the
    panic key and any cancel/reset/pause keys) at once; **Start Bot** re-enables
    them. While stopped, nothing can be triggered until you press Start Bot again.
+9. **Start on: Entering a zone** (in the Hotkeys section) replaces the trigger
+   hotkey. The rotation starts by itself when you enter a zone and stops only when
+   you enter a town or hideout. Moving from one zone to another leaves it running.
+   A Loop rotation runs until you reach town. A Once rotation runs one pass each
+   time you enter a zone, which suits buffs. Cancel, Reset and Pause keys still
+   work: Cancel stops it until the next zone. If you press Start Bot while already
+   in a zone, it starts straight away. The rotation still has to be Enabled and in
+   the Active Folder.
+
+   Zones are read from the game's log, `<game folder>/logs/Client.txt`. It is found
+   beside the running game, or in the default Steam folder. If yours is elsewhere,
+   set **Settings > Advanced > Client.txt path**. A town is an area whose id ends
+   in `_town`, and a hideout is one whose id contains `hideout`. Every area change
+   is written to the bot's log with its id. If a safe area still starts rotations,
+   add its id to `SAFE_AREA_IDS` in `poe2bot/zone_watcher.py`.
 
 Rotations are saved as one JSON file per rotation under `rotations/`, in whatever
 subfolder structure their Folder field puts them in.

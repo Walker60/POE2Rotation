@@ -228,8 +228,8 @@ class SettingsWindow(tk.Toplevel):
         self._screen_grab_label_var.set(display_name(self._master.screen_grab_hotkey))
 
     def _build_advanced_section(self, container):
-        """The four config.py values otherwise set by environment variables.
-        Applied live and persisted on Save."""
+        """The four config.py values otherwise set by environment variables,
+        plus the Client.txt path. Applied live and persisted on Save."""
         advanced = ttk.LabelFrame(container, text="Advanced", padding=8)
         advanced.pack(fill="x", pady=(8, 0))
 
@@ -237,6 +237,7 @@ class SettingsWindow(tk.Toplevel):
         self._panic_key_var = tk.StringVar(value=self._master.panic_key)
         self._min_tap_var = tk.StringVar(value=str(self._master.controller_min_tap_ms))
         self._controller_index_var = tk.StringVar(value=str(self._master.controller_index))
+        self._client_log_var = tk.StringVar(value=self._master.client_log_path or "")
 
         rows = (
             ("Target process:", self._process_var,
@@ -248,6 +249,9 @@ class SettingsWindow(tk.Toplevel):
             ("Controller index:", self._controller_index_var,
              "Which controller is your real, physically-held one -- an XInput slot (0-3) on "
              "Windows, or a position in the list of detected gamepads on Linux"),
+            ("Client.txt path:", self._client_log_var,
+             "The game log zone triggers read. Blank = find it beside the running game "
+             "(<game folder>/logs/Client.txt)"),
         )
         for label, var, hint in rows:
             row = ttk.Frame(advanced)
@@ -302,5 +306,7 @@ class SettingsWindow(tk.Toplevel):
         self._advanced_error_var.set("")
         self._advanced_error_label.pack_forget()
 
-        self._master._on_advanced_settings_changed(process_name, panic_key, min_tap_ms, controller_index)
+        client_log_path = self._client_log_var.get().strip().strip('"') or None
+        self._master._on_advanced_settings_changed(
+            process_name, panic_key, min_tap_ms, controller_index, client_log_path)
         messagebox.showinfo("Settings saved", "Advanced settings applied.", parent=self)
