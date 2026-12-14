@@ -23,6 +23,7 @@ _IS_WINDOWS = sys.platform == "win32"
 _GWL_EXSTYLE = -20
 _WS_EX_TRANSPARENT = 0x00000020
 _WS_EX_LAYERED = 0x00080000
+_LWA_ALPHA = 0x00000002
 _WS_EX_TOOLWINDOW = 0x00000080
 _WS_EX_NOACTIVATE = 0x08000000
 _WS_EX_APPWINDOW = 0x00040000
@@ -96,6 +97,9 @@ class ActivityWindow(tk.Toplevel):
         self._user_sized = False  # True once resized by hand this session -- then never auto-widened
         if _IS_WINDOWS:
             self.after_idle(self._apply_window_styles)
+            # Again once actually mapped: created while another app is in front,
+            # the wrapper window may not exist yet at idle time.
+            self.bind("<Map>", lambda e: self._apply_window_styles() if e.widget is self else None, add="+")
 
     # ---- placement / moving / resizing ---------------------------------------
 
@@ -138,8 +142,12 @@ class ActivityWindow(tk.Toplevel):
                 log.warning(f"activity overlay: could not save its position: {e}")
 
     def set_opacity(self, opacity: float):
+        self._opacity = opacity
         try:
             self.attributes("-alpha", opacity)
+            if _IS_WINDOWS:
+                # Tk drops WS_EX_LAYERED at alpha 1.0; restore click-through if on.
+                self._apply_window_styles()
         except tk.TclError:
             pass  # no compositor (some Linux setups) -- just stays opaque
 
@@ -176,15 +184,30 @@ class ActivityWindow(tk.Toplevel):
         """Windows only, best effort. WS_EX_NOACTIVATE: clicking never steals
         focus from the game (which would pause rotations that require game
         focus). WS_EX_TOOLWINDOW: hidden from Alt-Tab and the taskbar.
-        WS_EX_TRANSPARENT (needs WS_EX_LAYERED): click-through."""
+        WS_EX_TRANSPARENT (needs WS_EX_LAYERED): click-through.
+
+        Styles go on Tk's wrapper (outer) window, from wm_frame(). Never the
+        inner child window: a layered child is never drawn, which showed up
+        as an empty dark box. LAYERED is only added for click-through, and
+        then always with an alpha set, since a layered window without one is
+        invisible."""
         try:
             import ctypes
             user32 = ctypes.windll.user32
-            hwnd = user32.GetParent(self.winfo_id()) or self.winfo_id()
+            frame = self.wm_frame()
+            hwnd = int(frame, 16) if frame else 0
+            if not hwnd or hwnd == self.winfo_id():
+                return  # wrapper not created yet -- the <Map> binding retries
             style = user32.GetWindowLongW(hwnd, _GWL_EXSTYLE)
-            style = (style | _WS_EX_NOACTIVATE | _WS_EX_TOOLWINDOW | _WS_EX_LAYERED) & ~_WS_EX_APPWINDOW
-            style = (style | _WS_EX_TRANSPARENT) if self._click_through else (style & ~_WS_EX_TRANSPARENT)
+            style = (style | _WS_EX_NOACTIVATE | _WS_EX_TOOLWINDOW) & ~_WS_EX_APPWINDOW
+            if self._click_through:
+                style |= _WS_EX_TRANSPARENT | _WS_EX_LAYERED
+            else:
+                style &= ~_WS_EX_TRANSPARENT
             user32.SetWindowLongW(hwnd, _GWL_EXSTYLE, style)
+            if style & _WS_EX_LAYERED:
+                alpha = max(0, min(255, round(getattr(self, "_opacity", 1.0) * 255)))
+                user32.SetLayeredWindowAttributes(hwnd, 0, alpha, _LWA_ALPHA)
             user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, _SWP_FLAGS)
         except Exception as e:
             log.warning(f"activity overlay: could not set window styles: {e}")
