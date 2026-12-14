@@ -54,6 +54,9 @@ class RotationRunner:
         # across loops and pauses; cleared on reset and when the run ends.
         # Runner thread only.
         self._step_last_fired = {}
+        # id(step) -> {id(timer condition): jitter offset in seconds}, redrawn on
+        # each fire. Same lifetime as _step_last_fired. Runner thread only.
+        self._step_timer_offsets = {}
         self._thread = None
         self._start_stop_lock = threading.Lock()  # guards start()/stop() only; never held while joining
         # Lap stats logged to Activity after each repeated pass.
@@ -168,6 +171,7 @@ class RotationRunner:
                     resume_index = ()
                     self._current_path = ()  # so a pause during the reset delay resumes from step 1
                     self._step_last_fired.clear()
+                    self._step_timer_offsets.clear()
                     self._lap_count = 0
                     self._lap_started_at = time.perf_counter()
                     if self.rotation.reset_delay_ms > 0 and not self._wait_reset_delay():
@@ -211,6 +215,7 @@ class RotationRunner:
             self._notify_activity("Rotation stopped")
             self._notify(STATUS_IDLE)
             self._step_last_fired.clear()
+            self._step_timer_offsets.clear()
 
     def _do_pause(self) -> bool:
         """Block until the pause ends or reset()/stop() interrupts it. Returns
@@ -319,12 +324,12 @@ class RotationRunner:
     def _run_sleep_step(self, step: Step, label: str) -> bool:
         """Run a "" sleep step: wait delay_ms (+/- jitter) repeat_count times.
         Its conditions gate it with an instant check; timeout_ms is not polled."""
-        if not _fire_gate_passes(step, self._seconds_since_fired(step)):
+        if not _fire_gate_passes(step, self._seconds_since_fired(step), self._timer_offsets(step)):
             if not self._stop_event.is_set():
                 log.info(f"[{self.rotation.name}] sleep step's conditions not met; skipping")
                 self._notify_activity(f"{label}: sleep conditions not met, skipping")
             return True
-        hold_condition = _hold_override(step, self._seconds_since_fired(step))
+        hold_condition = _hold_override(step, self._seconds_since_fired(step), self._timer_offsets(step))
         log.debug(f"[{self.rotation.name}] sleep {step.delay_ms}ms"
                   + (f" x{step.repeat_count}" if step.repeat_count > 1 else ""))
         self._notify_activity(
@@ -336,7 +341,7 @@ class RotationRunner:
         """Wait for the fire gate, then fire repeat_count times or log the skip."""
         gate_passed = self._wait_for_fire_gate(step)
         if gate_passed:
-            hold_condition = _hold_override(step, self._seconds_since_fired(step))
+            hold_condition = _hold_override(step, self._seconds_since_fired(step), self._timer_offsets(step))
             self._notify_activity(
                 f"{label} ('{step.key}'): casting" + (" (hold override)" if hold_condition else ""))
             # The delay is only paid after an actual fire; a skipped cast moves on.
@@ -375,15 +380,30 @@ class RotationRunner:
         last_fired = self._step_last_fired.get(id(step))
         return (time.perf_counter() - last_fired) if last_fired is not None else None
 
+    def _timer_offsets(self, step: Step) -> dict:
+        return self._step_timer_offsets.get(id(step), {})
+
+    def _draw_timer_offsets(self, step: Step):
+        """Pick fresh +/- jitter for each of the step's timer conditions, so the
+        wait before its next fire varies."""
+        offsets = {}
+        for entry in step.conditions:
+            children = entry.conditions if isinstance(entry, SkillConditionGroup) else (entry,)
+            for condition in children:
+                if condition.match_type == "timer" and condition.timer_jitter_seconds > 0:
+                    jitter = condition.timer_jitter_seconds
+                    offsets[id(condition)] = random.uniform(-jitter, jitter)
+        self._step_timer_offsets[id(step)] = offsets
+
     def _wait_for_fire_gate(self, step: Step) -> bool:
         """True once the step's conditions allow firing. One instant check unless
         a "fire" entry has timeout_ms, in which case it polls up to the longest
         timeout (returning False at once on stop)."""
         deadline_ms = _max_fire_timeout_ms(step)
         if deadline_ms <= 0:
-            return _fire_gate_passes(step, self._seconds_since_fired(step))
+            return _fire_gate_passes(step, self._seconds_since_fired(step), self._timer_offsets(step))
         deadline = time.perf_counter() + deadline_ms / 1000
-        while not _fire_gate_passes(step, self._seconds_since_fired(step)):
+        while not _fire_gate_passes(step, self._seconds_since_fired(step), self._timer_offsets(step)):
             if time.perf_counter() >= deadline:
                 return False
             if self._stop_event.wait(timeout=_FIRE_GATE_POLL_S):
@@ -459,6 +479,7 @@ class RotationRunner:
         # Recorded after the stop check above, so an interrupt that lands after the
         # gate passed doesn't mark the step as fired.
         self._step_last_fired[id(step)] = time.perf_counter()
+        self._draw_timer_offsets(step)
         if step.key:
             self._pass_did_work = True
         repeat = max(1, step.repeat_count)

@@ -185,3 +185,55 @@ def askfloat(title, prompt, initialvalue=None, minvalue=None, maxvalue=None, par
 
     _run_modal(dialog, parent)
     return result["value"]
+
+
+def asktimer(title, seconds=5.0, jitter=0.0, parent=None):
+    """Prompt for a Timer condition's seconds and +/- jitter. Returns
+    (seconds, jitter), or None if cancelled."""
+    dialog, parent = _build_dialog(title, parent)
+    result = {"value": None}
+
+    fields = ttk.Frame(dialog, padding=(16, 16, 16, 0))
+    fields.pack(fill="x")
+    seconds_var = tk.StringVar(value=f"{seconds:g}")
+    jitter_var = tk.StringVar(value=f"{jitter:g}")
+    rows = (("Minimum seconds since this step's last use:", seconds_var),
+            ("Random jitter, +/- seconds (0 = none):", jitter_var))
+    entries = []
+    for row, (label, var) in enumerate(rows):
+        ttk.Label(fields, text=label).grid(row=row, column=0, sticky="w", padx=(0, 8), pady=2)
+        entry = ttk.Entry(fields, textvariable=var, width=8)
+        entry.grid(row=row, column=1, sticky="w", pady=2)
+        entries.append(entry)
+    entries[0].select_range(0, "end")
+    entries[0].focus_set()
+    error_var = tk.StringVar(value="")
+    ttk.Label(dialog, textvariable=error_var, foreground=theme.DANGER_COLOR,
+              padding=(16, 4, 16, 0)).pack(anchor="w")
+
+    def submit():
+        try:
+            seconds_value = float(seconds_var.get().strip())
+            jitter_value = float(jitter_var.get().strip() or 0)
+        except ValueError:
+            error_var.set("Enter a number in both fields.")
+            return
+        if seconds_value < 0.1:
+            error_var.set("Seconds must be at least 0.1.")
+            return
+        if jitter_value < 0:
+            error_var.set("Jitter cannot be negative.")
+            return
+        result["value"] = (seconds_value, jitter_value)
+        dialog.destroy()
+
+    dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+    dialog.bind("<Return>", lambda _e: submit())
+    dialog.bind("<Escape>", lambda _e: dialog.destroy())
+
+    btns = ttk.Frame(dialog, padding=16)
+    btns.pack()
+    _build_ok_cancel_buttons(dialog, btns, submit)
+
+    _run_modal(dialog, parent)
+    return result["value"]

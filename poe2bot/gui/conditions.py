@@ -90,12 +90,11 @@ class ConditionsMixin:
         apply = self._resolve_condition_add_target()
         if apply is None:
             return
-        seconds = messagebox.askfloat(
-            "Add Timer Condition", "Minimum seconds since this step's last use:",
-            initialvalue=5.0, minvalue=0.1, parent=self)
-        if seconds is None:
+        answer = messagebox.asktimer("Add Timer Condition", parent=self)
+        if answer is None:
             return
-        apply(Condition(match_type="timer", timer_seconds=seconds))
+        seconds, jitter = answer
+        apply(Condition(match_type="timer", timer_seconds=seconds, timer_jitter_seconds=jitter))
 
     # ---- editing the selected condition's match (detail editor buttons) -------
 
@@ -133,12 +132,13 @@ class ConditionsMixin:
         if location is None:
             return
         condition = self._condition_at(*location)
-        seconds = messagebox.askfloat(
-            "Edit Timer Condition", "Minimum seconds since this step's last use:",
-            initialvalue=condition.timer_seconds or 5.0, minvalue=0.1, parent=self)
-        if seconds is None:
+        answer = messagebox.asktimer("Edit Timer Condition", condition.timer_seconds or 5.0,
+                                     condition.timer_jitter_seconds, parent=self)
+        if answer is None:
             return
-        self._replacing_condition_applier(*location, condition)(Condition(match_type="timer", timer_seconds=seconds))
+        seconds, jitter = answer
+        self._replacing_condition_applier(*location, condition)(
+            Condition(match_type="timer", timer_seconds=seconds, timer_jitter_seconds=jitter))
 
     def _on_set_search_area_clicked(self):
         """Redraws only the selected image condition's search area, keeping its icon."""
@@ -244,11 +244,11 @@ class ConditionsMixin:
         replace = self._replacing_condition_applier(group_path, step_idx, cond_idx, subcond_idx, condition)
 
         if condition.match_type == "timer":
-            seconds = messagebox.askfloat(
-                "Edit Timer Condition", "Minimum seconds since this step's last use:",
-                initialvalue=condition.timer_seconds, minvalue=0.1, parent=self)
-            if seconds is not None:
-                replace(Condition(match_type="timer", timer_seconds=seconds))
+            answer = messagebox.asktimer("Edit Timer Condition", condition.timer_seconds or 5.0,
+                                         condition.timer_jitter_seconds, parent=self)
+            if answer is not None:
+                seconds, jitter = answer
+                replace(Condition(match_type="timer", timer_seconds=seconds, timer_jitter_seconds=jitter))
         else:
             self._capture_condition(condition.match_type, replace, default_confidence=condition.confidence,
                                     current_search_region=self._current_search_region(condition))

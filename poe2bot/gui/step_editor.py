@@ -426,7 +426,8 @@ class StepEditorMixin:
         if condition.name:
             base = condition.name
         elif condition.match_type == "timer" and condition.timer_seconds:
-            base = f"{condition.timer_seconds:g}s since last use"
+            jitter = f" \u00b1{condition.timer_jitter_seconds:g}s" if condition.timer_jitter_seconds > 0 else ""
+            base = f"{condition.timer_seconds:g}s{jitter} since last use"
         elif condition.match_type == "pixel" and condition.pixel_color:
             r, g, b = condition.pixel_color
             base = f"Pixel RGB({r},{g},{b})"

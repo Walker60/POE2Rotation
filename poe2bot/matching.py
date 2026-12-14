@@ -170,9 +170,12 @@ def capture_region(region) -> Image.Image:
     return Image.frombytes("RGB", shot.size, shot.rgb)
 
 
-def _check_condition(condition: Condition, label: str, seconds_since_fired: Optional[float] = None) -> bool:
+def _check_condition(condition: Condition, label: str, seconds_since_fired: Optional[float] = None,
+                     timer_offsets: Optional[dict] = None) -> bool:
     """True if `condition` matches now. A timer matches once timer_seconds have
-    passed since the step last fired (`seconds_since_fired`, from the caller).
+    passed since the step last fired (`seconds_since_fired`, from the caller),
+    plus this condition's jitter offset from `timer_offsets` (id(condition) ->
+    seconds, drawn by the runner each time the step fires).
 
     `negate` is applied last, whatever the match type, so an unconfigured
     negated condition always matches. What a match does depends on
@@ -183,7 +186,8 @@ def _check_condition(condition: Condition, label: str, seconds_since_fired: Opti
         elif seconds_since_fired is None:
             matched = True  # not fired yet this run
         else:
-            matched = seconds_since_fired >= condition.timer_seconds
+            offset = timer_offsets.get(id(condition), 0.0) if timer_offsets else 0.0
+            matched = seconds_since_fired >= max(0.0, condition.timer_seconds + offset)
     elif condition.match_type == "pixel":
         matched = _pixel_matches(condition.pixel_pos, condition.pixel_color, condition.confidence, label,
                                   condition.calib_width, condition.calib_height,
@@ -235,17 +239,19 @@ def calibration_scale_note(condition: Condition) -> Optional[str]:
     return f"Repositioned: game window moved from ({calib_left}, {calib_top}) to ({current_left}, {current_top})"
 
 
-def _group_matches(group: SkillConditionGroup, label: str, seconds_since_fired: Optional[float]) -> bool:
+def _group_matches(group: SkillConditionGroup, label: str, seconds_since_fired: Optional[float],
+                   timer_offsets: Optional[dict] = None) -> bool:
     """True if all ("all") or any ("any") child conditions match, each with its
     own negate. Children's action/timing fields are ignored.
 
     Empty groups are deliberately not special-cased: an empty "all" always
     matches and an empty "any" never does."""
-    results = (_check_condition(c, label, seconds_since_fired) for c in group.conditions)
+    results = (_check_condition(c, label, seconds_since_fired, timer_offsets) for c in group.conditions)
     return all(results) if group.match_logic == "all" else any(results)
 
 
-def _fire_gate_passes(step: Step, seconds_since_fired: Optional[float]) -> bool:
+def _fire_gate_passes(step: Step, seconds_since_fired: Optional[float],
+                      timer_offsets: Optional[dict] = None) -> bool:
     """True if every "fire" entry matches and no "block" entry does. Entries are
     Conditions or Condition Groups (a group's own action applies). "hold"
     entries are ignored here. Stops at the first deciding entry."""
@@ -253,16 +259,16 @@ def _fire_gate_passes(step: Step, seconds_since_fired: Optional[float]) -> bool:
         if isinstance(entry, SkillConditionGroup):
             if entry.action not in ("fire", "block"):
                 continue  # "hold" (or bad data) has no effect here
-            matched = _group_matches(entry, step.key or "step", seconds_since_fired)
+            matched = _group_matches(entry, step.key or "step", seconds_since_fired, timer_offsets)
             if entry.action == "block" and matched:
                 return False
             if entry.action == "fire" and not matched:
                 return False
         elif entry.action == "block":
-            if _check_condition(entry, step.key or "step", seconds_since_fired):
+            if _check_condition(entry, step.key or "step", seconds_since_fired, timer_offsets):
                 return False
         elif entry.action == "fire":
-            if not _check_condition(entry, step.key or "step", seconds_since_fired):
+            if not _check_condition(entry, step.key or "step", seconds_since_fired, timer_offsets):
                 return False
     return True
 
@@ -282,16 +288,17 @@ def _max_fire_timeout_ms(step: Step) -> int:
                 if entry.action == "fire" and entry.timeout_ms > 0), default=0)
 
 
-def _hold_override(step: Step, seconds_since_fired: Optional[float]) -> Optional[Union[Condition, SkillConditionGroup]]:
+def _hold_override(step: Step, seconds_since_fired: Optional[float],
+                   timer_offsets: Optional[dict] = None) -> Optional[Union[Condition, SkillConditionGroup]]:
     """The first matching "hold" entry (Condition or group), or None. Its
     hold_ms/delay_ms replace the step's for this fire; for a group, the
     group's own values apply, never a child's."""
     for entry in step.conditions:
         if entry.action != "hold":
             continue
-        matched = (_group_matches(entry, step.key or "step", seconds_since_fired)
+        matched = (_group_matches(entry, step.key or "step", seconds_since_fired, timer_offsets)
                    if isinstance(entry, SkillConditionGroup)
-                   else _check_condition(entry, step.key or "step", seconds_since_fired))
+                   else _check_condition(entry, step.key or "step", seconds_since_fired, timer_offsets))
         if matched:
             return entry
     return None

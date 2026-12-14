@@ -59,6 +59,7 @@ class Condition:
     pixel_color: Optional[Tuple[int, int, int]] = None           # expected (r, g, b) -- pixel mode
     confidence: float = 0.9                                      # image/pixel mode only
     timer_seconds: Optional[float] = None                        # timer mode: min seconds since the step last fired
+    timer_jitter_seconds: float = 0.0   # timer mode: random +/- on timer_seconds, redrawn each time the step fires
     negate: bool = False                                         # invert the match (e.g. act when an icon is ABSENT);
                                                                   # doesn't affect has_check()
     timeout_ms: int = 0     # "fire" only: 0 = one instant check; >0 = poll up to this long before
@@ -92,6 +93,7 @@ class Condition:
             pixel_color=_int_tuple(data.get("pixel_color")),
             confidence=_float_or(data, "confidence", 0.9),
             timer_seconds=_float_or(data, "timer_seconds", None),
+            timer_jitter_seconds=_float_or(data, "timer_jitter_seconds", 0.0),
             negate=bool(data.get("negate", False)),
             timeout_ms=_int_or(data, "timeout_ms", 0),
             hold_ms=_int_or(data, "hold_ms", None),
@@ -505,7 +507,9 @@ def _condition_match_problems(label: str, condition: Condition, allow_timer: boo
         # Timers have no confidence.
         problems.append(f"{label}: confidence must be greater than 0 and at most 1.")
     if condition.match_type == "timer":
-        pass  # has_check() already validated timer_seconds
+        # has_check() already validated timer_seconds
+        if condition.timer_jitter_seconds < 0:
+            problems.append(f"{label}: timer jitter cannot be negative.")
     elif condition.match_type == "pixel":
         if not (isinstance(condition.pixel_pos, tuple) and len(condition.pixel_pos) == 2):
             problems.append(f"{label}: has no calibrated point (recalibrate).")
