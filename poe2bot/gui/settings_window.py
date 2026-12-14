@@ -4,7 +4,7 @@ import keyboard
 import tkinter as tk
 from tkinter import ttk
 
-from poe2bot import updater
+from poe2bot import app_state, updater
 from poe2bot.gui import dialogs as messagebox
 from poe2bot.gui import geometry, theme
 from poe2bot.gui.controller_layouts import CONTROLLER_TYPE_LABELS
@@ -13,14 +13,10 @@ from poe2bot.hotkeys import display_name
 
 
 class SettingsWindow(tk.Toplevel):
-    """App-wide settings that don't belong to any one rotation: which input
-    device is active, whether the game needs OS focus to fire at all, the
-    controller-type label preference, the light/dark theme, the four
-    env-var-backed values poe2bot/config.py otherwise only reads at
-    startup, and shortcuts to the Activity/Hotkey Map windows and the logs
-    folder. `master` is the App instance -- every control here just drives
-    an existing App method/variable rather than owning any state of its
-    own, so closing and reopening this window loses nothing."""
+    """App-wide settings (active device, focus requirement, controller type,
+    app hotkeys, overlay, updates, Advanced config values). `master` is the
+    App; every control drives App state, so closing this window loses
+    nothing."""
 
     def __init__(self, master):
         super().__init__(master)
@@ -76,8 +72,32 @@ class SettingsWindow(tk.Toplevel):
 
         window_frame = ttk.LabelFrame(container, text="Windows", padding=8)
         window_frame.pack(fill="x", pady=(8, 0))
-        ttk.Button(window_frame, text="Show Activity Window",
-                   command=master._on_show_activity_window_clicked).pack(fill="x")
+        overlay_btns = ttk.Frame(window_frame)
+        overlay_btns.pack(fill="x")
+        overlay_btns.columnconfigure((0, 1, 2), weight=1)
+        ttk.Button(overlay_btns, text="Show Activity Overlay",
+                   command=master._on_show_activity_window_clicked).grid(row=0, column=0, sticky="ew")
+        ttk.Button(overlay_btns, text="Hide",
+                   command=master._on_hide_activity_window_clicked).grid(row=0, column=1, sticky="ew", padx=4)
+        ttk.Button(overlay_btns, text="Reset Position",
+                   command=master._on_reset_activity_overlay_clicked).grid(row=0, column=2, sticky="ew")
+        opacity_row = ttk.Frame(window_frame)
+        opacity_row.pack(fill="x", pady=(6, 0))
+        ttk.Label(opacity_row, text="Overlay opacity").pack(side="left")
+        opacity = ttk.Scale(opacity_row, from_=app_state.OVERLAY_MIN_OPACITY, to=1.0,
+                            variable=master.overlay_opacity_var, command=master._on_overlay_opacity_changed)
+        opacity.pack(side="left", fill="x", expand=True, padx=(8, 0))
+        opacity.bind("<ButtonRelease-1>", lambda _e: master._persist_app_state_quietly())
+        click_through = ttk.Checkbutton(
+            window_frame, text="Clicks pass through the overlay (to the game)",
+            variable=master.overlay_click_through_var, command=master._on_overlay_click_through_changed)
+        click_through.pack(anchor="w", pady=(4, 0))
+        if sys.platform != "win32":
+            click_through.state(["disabled"])
+        ttk.Label(window_frame, style=theme.HINT_LABEL_STYLE, wraplength=320, justify="left",
+                  text="While clicks pass through, the overlay can't be dragged or closed by "
+                       "clicking -- use Hide/Reset Position here, or turn this off to move it."
+                       + ("" if sys.platform == "win32" else " (Windows only.)")).pack(anchor="w", pady=(2, 6))
         ttk.Button(window_frame, text="Show Hotkey Map...",
                    command=master._on_show_hotkey_map_clicked).pack(fill="x", pady=(4, 0))
         ttk.Button(window_frame, text="Open Logs Folder",
@@ -89,33 +109,22 @@ class SettingsWindow(tk.Toplevel):
         self._build_screen_grab_section(container)
         self._build_advanced_section(container)
 
-        # A bare Canvas's own natural size has nothing to do with the size of
-        # the item drawn inside it -- without this, size_window_to_contents
-        # below would have nothing meaningful to measure and always fall back
-        # to min_width/min_height, opening far smaller than the actual content
-        # even on a big monitor with plenty of room to show all of it at once.
+        # A Canvas doesn't size to its content, so request the content's size
+        # or size_window_to_contents falls back to the minimums.
         container.update_idletasks()
         self._canvas.configure(width=container.winfo_reqwidth(), height=container.winfo_reqheight())
         geometry.size_window_to_contents(self, min_width=380, min_height=300)
 
     def _build_scroll_area(self) -> ttk.Frame:
-        """Wraps every section below in a Canvas + Scrollbar (the standard Tk
-        way to make an arbitrary stack of widgets scrollable, since ttk has
-        no native scrollable frame) so a window now resizable can be shrunk
-        below its natural content height -- e.g. to fit the Steam Deck's
-        small display -- without clipping anything. Returns the frame every
-        section packs into, same as the plain `container` this replaced.
-        See widgets.make_scrollable_area for the actual mechanics, shared
-        with App's own step-editor scroll area."""
+        """Returns a scrollable frame for the sections, so the window can
+        shrink to fit a small screen like the Steam Deck's."""
         canvas, container = make_scrollable_area(self, padding=12)
         self._canvas = canvas
         return container
 
     def _build_updates_section(self, container):
-        """Frozen/PyInstaller builds only (see updater.IS_SUPPORTED) -- a
-        plain `python main.py` run has no build artifact to replace itself
-        with, so this section doesn't exist there at all, rather than
-        showing a button that can't do anything."""
+        """Packaged builds only (updater.IS_SUPPORTED); a source run has
+        nothing to replace."""
         updates_frame = ttk.LabelFrame(container, text="Updates", padding=8)
         updates_frame.pack(fill="x", pady=(8, 0))
         ttk.Label(updates_frame, text=f"Current version: {updater.current_version()}",
@@ -123,28 +132,16 @@ class SettingsWindow(tk.Toplevel):
         self._update_btn = ttk.Button(
             updates_frame, text="Check for Updates...", command=self._master._on_check_for_updates_clicked)
         self._update_btn.pack(fill="x", pady=(4, 0))
-        # Determinate download progress bar -- created up front but never
-        # packed here, so it takes up no space until set_update_progress()
-        # first shows it (only while a download with a known size is
-        # actually in flight; see that method).
+        # Packed only during a download -- see set_update_progress.
         self._update_progress = ttk.Progressbar(updates_frame, orient="horizontal", mode="determinate", maximum=100)
 
     def set_update_button_state(self, state: str, text: str):
-        """Called from UpdaterMixin (poe2bot/gui/updater_ui.py) as a check/
-        download progresses -- kept as a method
-        rather than having that mixin reach into self._update_btn directly,
-        since this window is created once and reused via deiconify(), so
-        whatever's mid-flight when it's hidden needs a stable handle to
-        keep updating."""
+        """Called by UpdaterMixin as a check/download progresses."""
         self._update_btn.config(state=state, text=text)
 
     def set_update_progress(self, fraction: "float | None"):
-        """Shows/updates/hides the download progress bar below the Updates
-        button. Called from UpdaterMixin with a 0..1 fraction while the
-        update download is in progress and the server reported a size, and
-        with None the rest of the time (checking, extracting, installing,
-        done, or failed) -- so the bar is only ever visible during an actual
-        download, per its own docstring in updater.download_and_install()."""
+        """Shows the progress bar at `fraction` (0..1), or hides it for None.
+        UpdaterMixin passes a fraction only while downloading with a known size."""
         if fraction is None:
             self._update_progress.pack_forget()
             return
@@ -153,22 +150,14 @@ class SettingsWindow(tk.Toplevel):
         self._update_progress.config(value=max(0.0, min(1.0, fraction)) * 100)
 
     def set_vigembus_button_state(self, state: str, text: str):
-        """Same idea as set_update_button_state above, for ControllerDriverMixin
-        (poe2bot/gui/controller_driver_ui.py)'s "Install ViGEmBus Driver..."
-        button -- which only exists at all on Windows, see this window's own
-        Controller section."""
+        """Called by ControllerDriverMixin. The button exists only on Windows."""
         if sys.platform == "win32":
             self._vigembus_btn.config(state=state, text=text)
 
     def _build_bot_toggle_section(self, container):
-        """The Start/Stop Hotkey: fires App._toggle_bot from anywhere, even
-        with the game focused, without touching this Settings window or the
-        main window's own Start/Stop Bot button. Same physical-press
-        Bind.../controller-button Map.../Unbind pattern as the Screen Grab
-        Hotkey below -- but unlike every other hotkey in this app, it stays
-        live even while the bot is stopped (see HotkeyManager.
-        set_bot_toggle_hotkey), since restarting the bot is the one thing
-        that must still work at that point."""
+        """The Start/Stop Hotkey, which toggles the bot from anywhere. Unlike
+        other hotkeys it stays live while the bot is stopped, so it can
+        restart it."""
         toggle_frame = ttk.LabelFrame(container, text="Start/Stop Hotkey", padding=8)
         toggle_frame.pack(fill="x", pady=(8, 0))
 
@@ -193,8 +182,7 @@ class SettingsWindow(tk.Toplevel):
         self.set_bot_toggle_buttons_enabled(not self._master._bot_toggle_capture_busy)
 
     def set_bot_toggle_buttons_enabled(self, enabled: bool):
-        """Called from App while a physical-press/controller-button capture
-        for this row is in flight, same idea as set_screen_grab_buttons_enabled."""
+        """Called by App while a capture for this row is in flight."""
         state = "normal" if enabled else "disabled"
         self._bot_toggle_bind_btn.config(state=state)
         self._bot_toggle_map_btn.config(state=state)
@@ -204,15 +192,9 @@ class SettingsWindow(tk.Toplevel):
         self._bot_toggle_label_var.set(display_name(self._master.bot_toggle_hotkey))
 
     def _build_screen_grab_section(self, container):
-        """The Screen Grab Hotkey: arms a screenshot capture that a user can
-        trigger from anywhere (even with the game focused) while adding or
-        recalibrating an Image/Pixel condition, instead of the capture
-        happening immediately when they click Add -- see
-        CalibrationMixin._await_grab_hotkey_or_capture_now. Physical-press
-        Bind.../controller-button Map... buttons, same pattern as the
-        per-rotation Hotkey/Cancel/Reset/Pause rows (poe2bot/gui/app.py's
-        _build_hotkeys_section) -- but this is one app-wide value, like the
-        Panic Key below, not a per-rotation one, so it lives here instead."""
+        """The Screen Grab Hotkey: when set, adding or recalibrating an
+        Image/Pixel condition waits for it instead of capturing at once (see
+        CalibrationMixin._await_grab_hotkey_or_capture_now)."""
         grab_frame = ttk.LabelFrame(container, text="Screen Grab Hotkey", padding=8)
         grab_frame.pack(fill="x", pady=(8, 0))
 
@@ -236,9 +218,7 @@ class SettingsWindow(tk.Toplevel):
         self.set_screen_grab_buttons_enabled(not self._master._screen_grab_capture_busy)
 
     def set_screen_grab_buttons_enabled(self, enabled: bool):
-        """Called from CalibrationMixin while a physical-press/controller-
-        button capture for this row is in flight, same idea as
-        set_update_button_state/set_vigembus_button_state above."""
+        """Called by CalibrationMixin while a capture for this row is in flight."""
         state = "normal" if enabled else "disabled"
         self._screen_grab_bind_btn.config(state=state)
         self._screen_grab_map_btn.config(state=state)
@@ -248,9 +228,8 @@ class SettingsWindow(tk.Toplevel):
         self._screen_grab_label_var.set(display_name(self._master.screen_grab_hotkey))
 
     def _build_advanced_section(self, container):
-        """The four settings poe2bot/config.py otherwise only reads from
-        environment variables at startup -- editable here instead, applied
-        live and persisted to app_state.json the moment Save succeeds."""
+        """The four config.py values otherwise set by environment variables.
+        Applied live and persisted on Save."""
         advanced = ttk.LabelFrame(container, text="Advanced", padding=8)
         advanced.pack(fill="x", pady=(8, 0))
 
@@ -280,7 +259,7 @@ class SettingsWindow(tk.Toplevel):
         self._advanced_error_var = tk.StringVar(value="")
         self._advanced_error_label = ttk.Label(
             advanced, textvariable=self._advanced_error_var, foreground=theme.DANGER_COLOR, wraplength=320, justify="left")
-        # Not packed here -- only shown while there's an actual validation problem.
+        # Packed only while there's a validation problem.
 
         ttk.Button(advanced, text="Save", command=self._on_save_advanced_clicked).pack(fill="x", pady=(4, 0))
 
@@ -306,9 +285,7 @@ class SettingsWindow(tk.Toplevel):
             min_tap_ms = None
         try:
             controller_index = int(self._controller_index_var.get())
-            # 0-3 on Windows (XInput supports exactly 4 slots); Linux has no
-            # fixed ceiling (an index into however many gamepads evdev finds),
-            # so only reject a negative index there.
+            # XInput has 4 slots; on Linux it indexes the gamepads evdev finds.
             max_index = 3 if sys.platform == "win32" else None
             if controller_index < 0 or (max_index is not None and controller_index > max_index):
                 problems.append(

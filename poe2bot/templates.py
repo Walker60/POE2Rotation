@@ -21,13 +21,8 @@ def template_path(filename: str) -> str:
 
 
 def import_template_bytes(data: bytes) -> str:
-    """Writes `data` (raw PNG bytes read from an imported rotation bundle --
-    see storage.import_rotation_bundle) into TEMPLATES_DIR under a FRESH
-    random filename, never whatever name it arrived with -- so importing
-    the same bundle twice, or importing on a machine that happens to
-    already have an unrelated template with the same random-looking name,
-    can never collide with or silently overwrite an existing file. Returns
-    the new filename."""
+    """Write imported PNG bytes under a fresh random filename and return it.
+    Never reuses the bundle's name, so an import can't overwrite an existing file."""
     ensure_dir()
     new_filename = new_template_filename()
     with open(template_path(new_filename), "wb") as f:
@@ -50,11 +45,9 @@ def delete_template(filename) -> None:
 def sweep_unreferenced(keep: set) -> int:
     """Delete every file under TEMPLATES_DIR whose filename is not in `keep`.
 
-    Template files are created eagerly at calibration time, before a rotation (or
-    even a single step) is committed/saved, so this is the cleanup mechanism for
-    abandoned calibrations. A single file's removal failing (e.g. Windows file-in-use)
-    only logs a warning -- it doesn't abort the rest of the sweep, and that file will
-    be reconsidered next time this runs.
+    Templates are written at calibration time, before anything is saved, so this
+    cleans up abandoned calibrations. A failed removal only logs; it is retried
+    on the next sweep.
     """
     ensure_dir()
     deleted = 0

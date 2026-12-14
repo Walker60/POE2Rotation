@@ -14,23 +14,11 @@ log = get_logger()
 
 
 def _patch_linux_input_libs_root_check():
-    """`keyboard` and `mouse` both hard-fail on Linux with "You must be root
-    to use this library on linux" -- see either package's own _nixcommon.py:
-    `ensure_root()` is a bare `os.geteuid() != 0` check, not an actual
-    attempt to open /dev/input/*, so it fires unconditionally regardless of
-    whether the real open()/ioctl() calls these libraries go on to make
-    would actually succeed. Once /dev/uinput and /dev/input/* are properly
-    readable/writable by this user's own group membership (see README's
-    Steam Deck section and packaging/setup-steamdeck-permissions.sh -- the
-    exact same access poe2bot/controller_input.py's evdev-based reading
-    already relies on, non-root, on this same setup), that up-front gate is
-    simply wrong for this case: root was never actually required, correct
-    device permissions were. Patches every module-level binding of
-    ensure_root() in both packages (each of their _nix*.py submodules
-    imports it by name, so patching only _nixcommon's own copy wouldn't
-    reach the bound references those submodules already hold) to a no-op
-    instead of actually granting real root.
-    """
+    """`keyboard` and `mouse` refuse to run on Linux unless euid is 0, but
+    they only need read/write access to /dev/input/* and /dev/uinput, which
+    group permissions grant (see README's Steam Deck section). Replace
+    ensure_root() with a no-op in every _nix* submodule, since each imports
+    it by name."""
     import keyboard._nixcommon
     import keyboard._nixkeyboard
     import keyboard._nixmouse
@@ -78,14 +66,10 @@ CONTROLLER_DISPLAY_NAMES = {
 
 
 def _keyboard_event_matcher(key: str):
-    """A predicate telling whether a keyboard event is for `key`. Matches on
-    the event's name OR its scan code: on Windows the `keyboard` library
-    reports the *shifted* name while Shift is held ('1' arrives as '!', 'a'
-    as 'A'), so a pure name comparison would miss presses made while holding
-    Shift -- and, worse, a release made after pressing Shift, leaving a held
-    "once" rotation looping with no key-up ever recognized. Keypad events are
-    excluded from the scan-code path, since numpad keys share scan codes with
-    the arrow/navigation cluster."""
+    """Predicate: is a keyboard event for `key`? Matches by name or scan code,
+    because on Windows the name is shifted while Shift is held ('1' -> '!'),
+    which would otherwise miss presses and, worse, releases. Keypad events skip
+    the scan-code match since numpad keys share scan codes with the arrows."""
     try:
         scan_codes = frozenset(keyboard.key_to_scan_codes(key))
     except (ValueError, KeyError):
@@ -100,10 +84,8 @@ def _keyboard_event_matcher(key: str):
 
 
 def classify(hotkey) -> str:
-    """Which input device `hotkey` refers to: "mouse", "controller", or
-    "keyboard" (the fallback for any plain key name). Single source of
-    truth for the mouse/controller/keyboard triage that used to be
-    reimplemented independently in executor.py, models.py, and here."""
+    """Which device `hotkey` refers to: "mouse", "controller", or "keyboard"
+    (the fallback)."""
     if is_mouse_hotkey(hotkey):
         return "mouse"
     if is_controller_key(hotkey):
@@ -112,9 +94,8 @@ def classify(hotkey) -> str:
 
 
 def display_name(hotkey) -> str:
-    """Human-friendly label for a hotkey string (a keyboard key name,
-    'mouse:<button>', or 'controller:<button>'), for use anywhere the GUI
-    shows a hotkey to the user."""
+    """Human-friendly label for a keyboard, 'mouse:<button>', or
+    'controller:<button>' hotkey."""
     if not hotkey:
         return "(unbound)"
     kind = classify(hotkey)
@@ -128,37 +109,35 @@ def display_name(hotkey) -> str:
 
 
 class HotkeyManager:
-    """Maps global hotkeys (keyboard keys or mouse buttons) to rotation names and
-    dispatches into a RotationManager.
+    """Maps global hotkeys (keyboard keys, "mouse:<button>", or
+    "controller:<button>") to rotations and dispatches into a RotationManager.
 
-    Keyboard hotkeys are plain key name strings (e.g. "f6"); mouse hotkeys are
-    encoded as "mouse:<button>" (e.g. "mouse:right"). Multiple rotations may
-    share the same trigger hotkey -- pressing it fires every rotation bound to
-    it -- so, like the cancel/reset/pause keys below, trigger-key registration
-    wraps `keyboard.hook()`/`mouse.on_button()` directly (via
-    _register_action_key/_unregister_action_key) rather than
-    `keyboard.add_hotkey()`, which only tracks one remover per hotkey string
-    and would leak earlier registrations when several rotations share a key.
+    Several rotations may share a key, so rotation-scoped keys use
+    keyboard.hook()/mouse.on_button() directly (see _register_action_key);
+    keyboard.add_hotkey() tracks one remover per key string and would leak
+    registrations. Only the panic key uses add_hotkey().
     """
 
     def __init__(self, rotation_manager, panic_key: str = config.PANIC_KEY, screen_grab_hotkey: str = None,
                  bot_toggle_hotkey: str = None, on_bot_toggle=None):
         self._rotation_manager = rotation_manager
         self._panic_key = panic_key
-        self._trigger_keys = {}     # rotation name -> hotkey (config, survives enable/disable)
-        self._trigger_handlers = {} # rotation name -> ("keyboard"|"mouse", live handler), only while enabled
-        self._cancel_keys = {}     # rotation name -> cancel key (config, survives enable/disable)
-        self._cancel_handlers = {} # rotation name -> ("keyboard"|"mouse", live handler), only while enabled
-        self._reset_keys = {}      # rotation name -> reset key (config, survives enable/disable)
-        self._reset_handlers = {}  # rotation name -> ("keyboard"|"mouse", live handler), only while enabled
-        self._pause_keys = {}      # rotation name -> pause key (config, survives enable/disable)
-        self._pause_handlers = {}  # rotation name -> ("keyboard"|"mouse", live handler), only while enabled
-        self._screen_grab_hotkey = screen_grab_hotkey  # config, survives enable/disable -- see arm_screen_grab
-        self._screen_grab_handlers = {}  # only populated between arm_screen_grab() and disarm_screen_grab()
-        self._bot_toggle_hotkey = bot_toggle_hotkey  # config -- see set_bot_toggle_hotkey
-        self._bot_toggle_handlers = {}  # always populated (iff a hotkey is set), independent of _enabled
-        self._on_bot_toggle = on_bot_toggle  # callback passed once at construction; reused across rebinds
-        self._capture_lock = threading.Lock()  # serializes capture_next_key() -- see its docstring
+        # *_keys: rotation name -> key (config, survives enable/disable).
+        # *_handlers: rotation name -> (kind, down, up) live handles, only while enabled.
+        self._trigger_keys = {}
+        self._trigger_handlers = {}
+        self._cancel_keys = {}
+        self._cancel_handlers = {}
+        self._reset_keys = {}
+        self._reset_handlers = {}
+        self._pause_keys = {}
+        self._pause_handlers = {}
+        self._screen_grab_hotkey = screen_grab_hotkey
+        self._screen_grab_handlers = {}  # only while armed
+        self._bot_toggle_hotkey = bot_toggle_hotkey
+        self._bot_toggle_handlers = {}  # independent of _enabled
+        self._on_bot_toggle = on_bot_toggle
+        self._capture_lock = threading.Lock()  # see _capture()
         self._enabled = False
         self._register_panic_key()
         self._enabled = True
@@ -169,19 +148,10 @@ class HotkeyManager:
         return self._panic_key
 
     def set_panic_key(self, new_panic_key: str):
-        """Changes the reserved panic/stop-all key at runtime (e.g. from
-        Settings) -- unregisters the old one and registers the new one, if
-        hotkeys are currently enabled; otherwise just records it for the
-        next enable_all(). keyboard.unhook_all_hotkeys() is safe here for
-        the same reason disable_all() already uses it: the panic key is the
-        ONLY keyboard.add_hotkey()-based registration in this app -- every
-        rotation-scoped key uses keyboard.hook()/mouse.on_button() instead
-        (see _register_action_key), so this can't accidentally drop one of
-        those."""
-        # Validate before touching the live registration: a bad name would
-        # otherwise unhook the working panic key, then fail to register the
-        # new one -- leaving no panic key at all, and making every later
-        # enable_all() raise too.
+        """Change the panic/stop-all key, re-registering it if enabled.
+        unhook_all_hotkeys() only drops the panic key, the sole add_hotkey()
+        registration."""
+        # Validate first so a bad name can't leave us with no panic key.
         keyboard.parse_hotkey(new_panic_key)  # raises ValueError for an unknown key name
         if self._enabled:
             keyboard.unhook_all_hotkeys()
@@ -194,27 +164,16 @@ class HotkeyManager:
         return self._screen_grab_hotkey
 
     def set_screen_grab_hotkey(self, new_hotkey):
-        """Configure (or clear, if new_hotkey is falsy) the reserved hotkey
-        CalibrationMixin arms while a user is waiting to grab an Image/
-        Pixel condition's screenshot -- see arm_screen_grab/disarm_screen_grab.
-        Unlike the trigger/cancel/reset/pause keys, this is never itself
-        "live" outside of that short waiting window, so there's nothing to
-        re-register here -- disarming first is just a safety net in case
-        this is somehow called while a wait is already in flight."""
+        """Set (or clear, if falsy) the screen grab hotkey. It is only live
+        while armed, so there's nothing to re-register."""
         self.disarm_screen_grab()
         self._screen_grab_hotkey = new_hotkey
 
     def arm_screen_grab(self, on_press) -> bool:
-        """Registers `on_press` (called with no arguments, on the keyboard/
-        mouse/controller library's own thread -- same as every other
-        action-key callback in this class) against the configured screen
-        grab hotkey, so CalibrationMixin's "waiting for screen grab" dialog
-        can be notified the moment it's physically pressed, regardless of
-        which window (if any) currently has OS focus. Returns False (and
-        registers nothing) if no screen grab hotkey is configured. Callers
-        must call disarm_screen_grab() exactly once afterward, whether or
-        not the hotkey ever actually fired (cancelling the wait disarms it
-        too)."""
+        """Register `on_press` on the screen grab hotkey, regardless of focus.
+        It is called on the input library's thread, not Tk's. Returns False if
+        no hotkey is configured. Callers must always disarm_screen_grab()
+        afterward."""
         self.disarm_screen_grab()  # in case a previous wait was left armed
         if not self._screen_grab_hotkey:
             return False
@@ -229,17 +188,9 @@ class HotkeyManager:
         return self._bot_toggle_hotkey
 
     def set_bot_toggle_hotkey(self, new_hotkey):
-        """Configure (or clear, if new_hotkey is falsy) the hotkey that fires
-        App._toggle_bot -- starting/stopping the bot's own hotkey listening.
-        Registered via _register_action_key, same as the screen grab hotkey,
-        so it can be a keyboard key, mouse button, or controller button --
-        but unlike every other action key in this class (including the
-        screen grab hotkey, which is only ever live between arm_screen_grab()
-        and disarm_screen_grab()), this one is always live and completely
-        independent of _enabled: it's kept out of the four rotation-scoped
-        registries enable_all()/disable_all() manage, so disable_all() never
-        unregisters it -- the whole point of this hotkey is to still be
-        pressable while the bot is stopped and every other hotkey is dead."""
+        """Set (or clear, if falsy) the Start/Stop hotkey. It stays live
+        regardless of _enabled -- it must work while the bot is stopped -- so
+        it is kept out of the registries disable_all() clears."""
         self._unregister_action_key(self._bot_toggle_handlers, "toggle")
         self._bot_toggle_hotkey = new_hotkey
         self._register_bot_toggle_key()
@@ -250,20 +201,15 @@ class HotkeyManager:
                 self._bot_toggle_handlers, "toggle", self._bot_toggle_hotkey, self._on_bot_toggle)
 
     def bound_to(self, hotkey: str) -> list:
-        """Names of every rotation currently bound to `hotkey` (may be more
-        than one, since multiple rotations are allowed to share a trigger
-        hotkey). Read-only pre-check -- does not touch the OS hook."""
+        """Names of every rotation bound to `hotkey` as a trigger."""
         return [name for name, key in self._trigger_keys.items() if key == hotkey]
 
     def cancel_key_for(self, rotation_name: str):
         return self._cancel_keys.get(rotation_name)
 
     def set_cancel_key(self, rotation_name: str, cancel_key):
-        """Configure (or clear, if cancel_key is falsy) the key that immediately
-        stops `rotation_name` if it's running -- e.g. the game's dodge key, so any
-        rotation can be interrupted mid-cast. Multiple rotations may share the
-        same cancel key: pressing it just stops whichever of them happen to be
-        running."""
+        """Set (or clear) the key that stops `rotation_name` if running, e.g.
+        the game's dodge key. May be shared by several rotations."""
         self._set_action_key(self._cancel_keys, self._cancel_handlers,
                               self._rotation_manager.cancel, rotation_name, cancel_key)
 
@@ -271,10 +217,8 @@ class HotkeyManager:
         return self._reset_keys.get(rotation_name)
 
     def set_reset_key(self, rotation_name: str, reset_key):
-        """Configure (or clear, if reset_key is falsy) the key that immediately
-        restarts `rotation_name` from its first step if it's running. Same
-        sharing rules as the cancel key: not exclusive, multiple rotations may
-        use the same reset key."""
+        """Set (or clear) the key that restarts `rotation_name` from its first
+        step if running. May be shared."""
         self._set_action_key(self._reset_keys, self._reset_handlers,
                               self._rotation_manager.reset, rotation_name, reset_key)
 
@@ -282,18 +226,14 @@ class HotkeyManager:
         return self._pause_keys.get(rotation_name)
 
     def set_pause_key(self, rotation_name: str, pause_key):
-        """Configure (or clear, if pause_key is falsy) the key that immediately
-        freezes `rotation_name` in place if it's running. Same sharing rules as
-        the cancel/reset keys: not exclusive, multiple rotations may use the
-        same pause key."""
+        """Set (or clear) the key that pauses `rotation_name` if running. May
+        be shared."""
         self._set_action_key(self._pause_keys, self._pause_handlers,
                               self._rotation_manager.pause, rotation_name, pause_key)
 
     def _set_action_key(self, keys: dict, handlers: dict, action_fn, rotation_name: str, action_key):
-        """Shared body behind set_cancel_key()/set_reset_key()/set_pause_key():
-        unregister whatever this rotation was previously bound to in `keys`/
-        `handlers`, record the new key, and (if non-empty and hotkeys are
-        currently enabled) register it against `action_fn(rotation_name)`."""
+        """Replace this rotation's key in `keys`, registering it against
+        `action_fn(rotation_name)` if set and enabled."""
         self._unregister_action_key(handlers, rotation_name)
         keys[rotation_name] = action_key
         if action_key and self._enabled:
@@ -302,19 +242,10 @@ class HotkeyManager:
                 lambda n=rotation_name: action_fn(n))
 
     def _register_action_key(self, handlers: dict, rotation_name: str, action_key: str, on_down, on_up=None):
-        """Shared machinery behind bind()/set_cancel_key()/set_reset_key()/
-        set_pause_key(): all need a many-rotations-to-one-key registration, so
-        all wrap keyboard.hook()/mouse.on_button() directly rather than
-        keyboard.add_hotkey(), which assumes one callback per key combo.
-
-        Keyboard registrations ignore auto-repeat and match by scan code as
-        well as name -- see _keyboard_event_matcher.
-
-        `on_up` is optional and, today, only ever passed for a trigger key
-        (see RotationManager.trigger_released's docstring for why a rotation
-        needs to know when its trigger is physically released, not just
-        pressed) -- cancel/reset/pause have no use for a release, so their
-        registrations simply leave it as None."""
+        """Register `on_down` (and optional `on_up`, used for trigger keys) for
+        a keyboard, mouse, or controller key, storing the handles in
+        `handlers[rotation_name]`. Keyboard registrations ignore auto-repeat
+        and match via _keyboard_event_matcher."""
         if is_mouse_hotkey(action_key):
             button = mouse_button_of(action_key)
             down_handler = mouse.on_button(on_down, buttons=(button,), types=(mouse.DOWN,))
@@ -338,11 +269,8 @@ class HotkeyManager:
             matches = _keyboard_event_matcher(action_key)
             held = [False]
 
-            # One hook for both edges. `held` swallows the OS's auto-repeat
-            # KEY_DOWNs while the key stays down -- without it, holding a Loop
-            # rotation's trigger past the repeat delay would toggle it off and
-            # on again, and holding a toggle-mode pause key would pause then
-            # immediately unpause.
+            # `held` swallows auto-repeat KEY_DOWNs, which would otherwise
+            # toggle a Loop rotation or a toggle-mode pause off and on again.
             def on_key_event(event, cb_down=on_down, cb_up=on_up):
                 if not matches(event):
                     return
@@ -379,22 +307,18 @@ class HotkeyManager:
                 keyboard.unhook(up_handler)
 
     def _register_panic_key(self):
-        # Always a keyboard key (config.PANIC_KEY, default 'f12') -- kept keyboard-only
-        # since it's a fixed reserved key, not something the user rebinds to a mouse button.
+        # Keyboard-only by design.
         try:
             keyboard.add_hotkey(self._panic_key, self._rotation_manager.stop_all)
         except ValueError:
-            # A bad saved/env value must never leave the app with no panic key,
-            # nor make startup or every enable_all() raise -- fall back to f12.
+            # Never leave the app without a panic key; fall back to f12.
             log.error(f"panic key '{self._panic_key}' is not a recognized key name; using 'f12' instead")
             self._panic_key = "f12"
             keyboard.add_hotkey(self._panic_key, self._rotation_manager.stop_all)
 
     def bind(self, hotkey: str, rotation_name: str):
-        """Bind `rotation_name` to `hotkey`. Multiple rotations may be bound to
-        the same hotkey -- pressing it fires all of them -- so, unlike the old
-        exclusive design, this never rejects a hotkey just because another
-        rotation already uses it."""
+        """Bind `rotation_name` to `hotkey`. Several rotations may share a
+        hotkey; pressing it fires all of them."""
         if hotkey == self._panic_key:
             raise ValueError(f"'{display_name(hotkey)}' is reserved as the panic/stop-all key")
         if self._trigger_keys.get(rotation_name) == hotkey:
@@ -421,14 +345,8 @@ class HotkeyManager:
             self.bind(new_hotkey, rotation_name)
 
     def _action_key_specs(self):
-        """(keys dict, handlers dict, action_fn, release_fn) for every
-        rotation-scoped hotkey action -- trigger, cancel, reset, pause -- in
-        the order enable_all() has always registered them. Shared by
-        enable_all() and _suspend_all_action_keys() so both stay in sync by
-        construction instead of by separately-maintained loops. release_fn is
-        None for cancel/reset/pause, which have no use for a release event --
-        only a trigger key needs to tell a held rotation apart from a
-        released one (see RotationManager.trigger_released)."""
+        """(keys, handlers, action_fn, release_fn) for trigger, cancel, reset
+        and pause. release_fn is None except for triggers."""
         return (
             (self._trigger_keys, self._trigger_handlers,
              self._rotation_manager.trigger, self._rotation_manager.trigger_released),
@@ -453,11 +371,7 @@ class HotkeyManager:
     def disable_all(self):
         if not self._enabled:
             return
-        # Releases the panic key (an add_hotkey()-based registration, untouched by
-        # the four registries below). Each registry's own entries are unhooked
-        # individually via _unregister_action_key, which already dispatches
-        # correctly by kind (keyboard/mouse/controller) -- no bulk mouse.unhook_all()
-        # or per-kind patch-up loop needed on top of that.
+        # Releases the panic key (the only add_hotkey() registration).
         keyboard.unhook_all_hotkeys()
         for handlers in (self._trigger_handlers, self._cancel_handlers,
                           self._reset_handlers, self._pause_handlers):
@@ -467,20 +381,14 @@ class HotkeyManager:
 
     @contextlib.contextmanager
     def _suspend_all_action_keys(self):
-        """Temporarily unregisters every currently-bound trigger/cancel/reset/
-        pause handler (every rotation, all three kinds) so a capture flow's
-        physical input doesn't also fire whatever action currently owns it,
-        then restores them all on exit. Shared by capture_next_key() and
-        capture_next_mouse_button() -- both mutate/restore the same
-        registries, so callers must hold self._capture_lock around this too,
-        not just each other."""
+        """Unregister every rotation action key (and the Start/Stop hotkey) so
+        input pressed during capture doesn't fire them; restore on exit.
+        Callers must hold self._capture_lock."""
         if self._enabled:
             for keys, handlers, _, _ in self._action_key_specs():
                 for rotation_name in list(keys.keys()):
                     self._unregister_action_key(handlers, rotation_name)
-        # The Start/Stop Hotkey is live regardless of _enabled, so suspend it
-        # too -- otherwise pressing it in order to bind it somewhere else would
-        # also toggle the bot.
+        # Start/Stop is live regardless of _enabled, so suspend it too.
         self._unregister_action_key(self._bot_toggle_handlers, "toggle")
         try:
             yield
@@ -497,9 +405,7 @@ class HotkeyManager:
                                 (lambda n=rotation_name, fn=release_fn: fn(n)) if release_fn else None)
 
     def _attach_keyboard_capture(self, on_value):
-        """Register a one-shot keyboard key-down listener that reports the
-        key name to `on_value`; return the matching detach callable. Shared
-        capture-source helper -- see _capture()'s docstring."""
+        """Report key-down names to `on_value`; return a detach callable."""
         def on_key_event(event):
             if event.event_type == keyboard.KEY_DOWN:
                 on_value(event.name)
@@ -507,10 +413,7 @@ class HotkeyManager:
         return lambda: keyboard.unhook(on_key_event)
 
     def _attach_mouse_capture(self, on_value):
-        """Register a one-shot mouse button-down listener that reports the
-        encoded "mouse:<button>" hotkey to `on_value`; return the matching
-        detach callable. Shared capture-source helper -- see _capture()'s
-        docstring."""
+        """Report "mouse:<button>" presses to `on_value`; return a detach callable."""
         def on_mouse_event(event):
             if isinstance(event, mouse.ButtonEvent) and event.event_type == mouse.DOWN:
                 on_value(encode_mouse_hotkey(event.button))
@@ -518,10 +421,8 @@ class HotkeyManager:
         return lambda: mouse.unhook(on_mouse_event)
 
     def _attach_controller_capture(self, on_value):
-        """Register a one-shot controller button-down listener that reports
-        the encoded "controller:<button>" hotkey to `on_value`; return the
-        matching detach callable. Shared capture-source helper -- see
-        _capture()'s docstring."""
+        """Report "controller:<button>" presses to `on_value`; return a detach
+        callable."""
         reader = get_controller_reader()
         def on_controller_event(button_name):
             on_value(encode_controller_key(button_name))
@@ -529,24 +430,11 @@ class HotkeyManager:
         return lambda: reader.off_any_button_down(on_controller_event)
 
     def _capture(self, attach_fns) -> str:
-        """BLOCKING -- call from a background thread only, never the Tk main
-        thread. Shared implementation behind capture_next_key() and
-        capture_next_mouse_button(): temporarily suspends every bound
-        rotation hotkey -- trigger, cancel, reset, and pause alike (not the
-        panic key) -- so the input being pressed to bind doesn't also fire
-        whatever action currently owns it, then waits for the first of
-        `attach_fns` (each one of the _attach_*_capture methods above) to
-        report a value, and returns it.
+        """BLOCKING -- never call from the Tk main thread. With action keys
+        suspended, return the first value any of `attach_fns` reports.
 
-        Guarded by self._capture_lock so two overlapping calls (e.g. the GUI
-        lets a user click a second "Bind ..." button before the first capture
-        resolves) can't both unregister-then-restore concurrently -- without
-        this, both callers' restore step would re-register every action key,
-        leaving a duplicate, permanently orphaned hook that nothing could ever
-        unhook again short of restarting the process. Both public methods
-        share this lock (via _suspend_all_action_keys()), since they both
-        mutate/restore the same registries and so must be mutually exclusive
-        with each other, not just with themselves.
+        The lock stops overlapping captures (e.g. two "Bind" clicks) from both
+        restoring the registries, which would leave orphaned duplicate hooks.
         """
         with self._capture_lock, self._suspend_all_action_keys():
             result = {}
@@ -566,18 +454,12 @@ class HotkeyManager:
                     detach()
 
     def capture_next_key(self) -> str:
-        """BLOCKING -- waits for the next physical keyboard key-down, mouse
-        button-down, or controller button-down, whichever comes first, and
-        returns it -- a plain key name for a keyboard press, "mouse:<button>"
-        for a mouse click, or "controller:<button>" for a controller press.
-        See _capture() for the suspend/restore/locking discipline."""
+        """BLOCKING -- return the next keyboard, mouse, or controller press as
+        a hotkey string. See _capture()."""
         return self._capture((self._attach_keyboard_capture, self._attach_mouse_capture,
                                self._attach_controller_capture))
 
     def capture_next_mouse_button(self) -> str:
-        """BLOCKING -- same as capture_next_key(), but listens ONLY to the
-        mouse -- for the step editor's mouse-only capture, where a stray
-        keyboard/controller event must not be able to win the race and
-        silently write the wrong kind of value into a field meant to hold a
-        mouse button."""
+        """BLOCKING -- like capture_next_key() but mouse only, so a stray key
+        can't land in a mouse-button field."""
         return self._capture((self._attach_mouse_capture,))

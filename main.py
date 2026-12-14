@@ -3,16 +3,10 @@ import sys
 
 
 def _enable_dpi_awareness():
-    """Must run before poe2bot.gui is imported, and before any Tk window
-    exists. Setting this affects how Win32 reports screen/mouse coordinates
-    for the whole process from that point on -- if it happened at some
-    other, accidental time relative to Tk's own window creation instead
-    (e.g. as an import-time side effect of some other dependency calling
-    the older, coarser SetProcessDPIAware() itself), Tk's
-    winfo_screenwidth()/event.x_root could end up disagreeing with
-    anything doing its own raw screen-pixel math on any display running
-    above 100% scaling. Doing this ourselves, first, with the more capable
-    per-monitor API removes any dependency on import ordering."""
+    """Must run before poe2bot.gui is imported and before any Tk window exists.
+    DPI awareness changes how Win32 reports coordinates process-wide, so setting
+    it first (per-monitor) keeps Tk's coordinates consistent with raw screen-pixel
+    math above 100% scaling, regardless of what other imports might do."""
     if sys.platform != "win32":
         return
     try:
@@ -34,11 +28,8 @@ from poe2bot.log_setup import get_logger
 
 
 def main():
-    # Best-effort backstop for a poe2bot.old directory a previous update's
-    # own cleanup didn't finish removing -- see updater.cleanup_stale_update()'s
-    # docstring. A no-op on every ordinary startup (not running frozen at
-    # all, or nothing left over), so it's safe to call unconditionally
-    # before the app itself starts.
+    # Backstop for a poe2bot.old a previous update didn't finish removing;
+    # a no-op otherwise.
     updater.cleanup_stale_update()
     log = get_logger()
     e = log_setup.file_logging_error

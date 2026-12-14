@@ -7,21 +7,13 @@ from poe2bot.gui import dialogs as messagebox
 
 
 class UpdaterMixin:
-    """The Settings window's "Updates" section (frozen/PyInstaller builds
-    only -- see poe2bot/updater.py's IS_SUPPORTED, and SettingsWindow, which
-    hides this section entirely when that's False -- works the same way on
-    both the Linux/Steam Deck build and the Windows build): checking for a
-    newer build, downloading and installing it, and restarting into it.
-    Mixed into App (see poe2bot/gui/app.py) -- the actual check/download
-    runs on a background thread, hopping results back to the Tk thread via
-    self.status_queue exactly the way HotkeysMixin's/StepEditorMixin's own
-    capture flows already do (see app.py's _CAPTURE_SENTINEL_HANDLERS)."""
+    """Check for, install and restart into updates (packaged Windows and
+    Linux builds; see updater.IS_SUPPORTED). Work runs on worker threads
+    and reports back via status_queue. Mixed into App."""
 
-    # True from "Check for Updates" until that check (and any download it
-    # leads to) has finished. Kept here rather than only as the Settings
-    # button's disabled state, because closing and reopening Settings rebuilds
-    # that button enabled -- which let a second download run concurrently with
-    # the first, both renaming the live install directory.
+    # True from "Check for Updates" until the check and any download finish.
+    # Not just the button state: reopening Settings rebuilds the button enabled,
+    # and two concurrent downloads would both rename the install directory.
     _update_busy = False
 
     def _on_check_for_updates_clicked(self):
@@ -99,14 +91,8 @@ class UpdaterMixin:
                 f"(If you restart later instead, it's applied the next time you close the app.)",
                 parent=self._update_dialog_parent()):
             return
-        # The same cleanup _on_close() does, minus destroying the Tk root --
-        # a successful exec() below replaces this whole process, so there'd
-        # be nothing left to have destroyed anyway; left undestroyed
-        # specifically so a (very unlikely) exec failure still has a live
-        # window to report the error in, rather than the app just vanishing.
-        # Flushing first matters: on both platforms restart_into_new_version()
-        # re-copies user data from the old install into the new build, so it
-        # has to be on disk before that happens.
+        # _on_close's cleanup, minus destroy(), so a failed exec can still show
+        # an error. Flush first: the restart copies user data into the new build.
         self._flush_pending_autosave()
         self.rotation_manager.stop_all()
         self.rotation_manager.join_all()

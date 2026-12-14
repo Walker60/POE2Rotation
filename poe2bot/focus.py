@@ -1,21 +1,9 @@
-"""Finds/queries the target game window: which process it is, whether it
-currently has OS focus, and its client-area rect in absolute screen pixels.
+"""Finds the game process and window: whether it has OS focus, and its
+client-area rect in absolute screen pixels.
 
-Two platform backends live side by side in this one module (selected once,
-at import time, via _IS_WINDOWS) rather than as separate files, so every
-caller (executor.py, gui/calibration.py) keeps importing exactly the same
-three functions (reset_process_cache/is_game_focused/game_window_client_rect)
-regardless of platform:
-
-- Windows: raw ctypes.windll.user32 calls -- unchanged from before Linux
-  support existed, see the Win32 section below for the original rationale
-  comments.
-- Linux (Steam Deck, X11 session only -- see README's Steam Deck section):
-  python-xlib + EWMH conventions (_NET_ACTIVE_WINDOW/_NET_CLIENT_LIST/
-  _NET_WM_PID/_NET_WM_STATE), which is the direct X11 analogue of
-  EnumWindows+GetWindowThreadProcessId+GetClientRect+ClientToScreen. This
-  is UNVERIFIED against a real Proton-hosted game window -- see the Steam
-  Deck section of README.md for what to check first.
+Backends are chosen at import time: Win32 via ctypes on Windows, and
+python-xlib + EWMH on Linux (X11 sessions only; unverified against a real
+Proton game window -- see README's Steam Deck section).
 """
 import re
 import sys
@@ -36,12 +24,8 @@ if _IS_WINDOWS:
     import ctypes
     from ctypes import wintypes
 
-    # GetForegroundWindow/GetWindowThreadProcessId MUST have explicit restype/argtypes.
-    # Without them, ctypes assumes a plain 32-bit signed `int` return, but HWND is a
-    # pointer-sized handle -- on 64-bit Windows, any handle whose value has its high bit
-    # set gets misread as a *negative* Python int, which then corrupts the PID lookup in
-    # GetWindowThreadProcessId and makes is_game_focused() intermittently return False
-    # even while the target window genuinely is in the foreground.
+    # Explicit restype/argtypes are required: ctypes defaults to a 32-bit int, which
+    # truncates 64-bit HWNDs and makes is_game_focused() intermittently return False.
     _get_foreground_window = ctypes.windll.user32.GetForegroundWindow
     _get_foreground_window.restype = wintypes.HWND
     _get_foreground_window.argtypes = []
@@ -62,12 +46,8 @@ if _IS_WINDOWS:
     _get_client_rect.restype = wintypes.BOOL
     _get_client_rect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
 
-    # GetClientRect alone only gives the client area's SIZE, always relative to its own
-    # (0, 0) -- ClientToScreen is what maps that origin to an absolute virtual-desktop
-    # position, which is what a calibrated pixel_pos/region is actually expressed in (see
-    # game_window_client_rect). Needed so a calibration done on a secondary monitor (or
-    # any window not sitting at the desktop's own (0, 0)) rescales correctly instead of
-    # silently assuming the window's client area starts at the desktop origin.
+    # GetClientRect is relative to (0, 0); ClientToScreen gives the absolute origin,
+    # which calibrated positions need on secondary monitors or in windowed mode.
     _client_to_screen = ctypes.windll.user32.ClientToScreen
     _client_to_screen.restype = wintypes.BOOL
     _client_to_screen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
@@ -77,11 +57,8 @@ if _IS_WINDOWS:
     _enum_windows.restype = wintypes.BOOL
     _enum_windows.argtypes = [_WNDENUMPROC, wintypes.LPARAM]
 else:
-    # Soft/lazy: python-xlib is a Linux-only extra (see requirements.txt),
-    # never installed/importable on Windows, and this whole module must
-    # still import cleanly even if it's missing on Linux too -- callers
-    # degrade to "not focused"/None (via _x11_available()'s one-time
-    # warning) rather than crashing the app at startup.
+    # python-xlib is optional: if missing, callers get "not focused"/None plus a
+    # one-time warning instead of a crash at startup.
     try:
         from Xlib import X, display
         from Xlib.error import XError
@@ -93,11 +70,8 @@ else:
     else:
         _xlib_import_error = None
 
-    # One Xlib Display connection per thread, created lazily -- Xlib connections
-    # aren't safe to share across threads without extra locking, and this module
-    # is polled concurrently from the GUI thread and from every running
-    # RotationRunner's own thread (see executor.py) -- mirrors executor.py's
-    # _screen_capture()'s "one mss instance per thread" pattern.
+    # One Xlib Display per thread: connections aren't thread-safe, and this is
+    # polled from the Tk thread and every RotationRunner thread.
     _thread_local = threading.local()
 
 _cached_pid = None
@@ -111,11 +85,8 @@ _no_xlib_warning = WarnOnce()
 
 
 def reset_process_cache():
-    """Forces the next is_game_focused() call to re-search for the
-    configured game process by name, instead of trusting a cached pid --
-    call this after changing config.GAME_PROCESS_NAME at runtime (e.g. from
-    Settings), since the cache otherwise only invalidates once the
-    previously-found pid stops existing."""
+    """Drop the cached pid so the next lookup rescans by name. Call after
+    changing config.GAME_PROCESS_NAME at runtime."""
     global _cached_pid, _last_failed_scan
     _cached_pid = None
     _last_failed_scan = None
@@ -201,23 +172,9 @@ def _is_game_focused_x11(pid) -> bool:
 
 
 def _client_rect_if_valid(hwnd, pid):
-    """(left, top, width, height) of hwnd's client area, in absolute
-    virtual-desktop pixels, if it's a visible, non-minimized top-level
-    window actually owned by `pid` with a sane (nonzero) size -- else None.
-    Shared by game_window_client_rect()'s focused-window fast path and its
-    EnumWindows fallback below, so both apply exactly the same "is this
-    actually usable" checks. Minimized is excluded because IsWindowVisible
-    alone stays true for a minimized window, whose reported client rect
-    isn't a meaningful screen size.
-
-    `left`/`top` come from ClientToScreen, not just GetClientRect (which
-    only ever reports a rect relative to its own (0, 0)) -- a calibrated
-    pixel_pos/region is stored in absolute screen pixels (see
-    overlays.py), so rescaling it needs to know where the client area
-    actually sits on screen, not just how big it is. Without this, a
-    window that isn't sitting at the desktop's own (0, 0) -- e.g. one on a
-    secondary monitor, or in windowed mode -- would rescale against the
-    wrong reference frame."""
+    """Absolute (left, top, width, height) of hwnd's client area if it is a
+    visible, non-minimized, nonzero-sized window owned by `pid`, else None.
+    Minimized is checked separately because IsWindowVisible stays true for it."""
     if not hwnd or not _is_window_visible(hwnd) or _is_iconic(hwnd):
         return None
     owner_pid = wintypes.DWORD(0)
@@ -237,29 +194,12 @@ def _client_rect_if_valid(hwnd, pid):
 
 
 def game_window_client_rect():
-    """(left, top, width, height) of the configured game process's main
-    window client area (i.e. its actual rendering surface, excluding the
-    title bar/borders), in absolute virtual-desktop pixels -- the
-    reference frame poe2bot/scaling.py rescales a calibrated condition
-    against so it still lines up after moving to a different monitor/
-    computer at a different resolution or aspect ratio, or after simply
-    being repositioned. None if the game process can't be found, or has no
-    suitably-sized visible top-level window (e.g. it's still loading).
+    """Absolute (left, top, width, height) of the game's client area -- the
+    frame scaling.py rescales against -- or None if not found (e.g. loading).
 
-    Deliberately independent of is_game_focused() -- unlike that check,
-    this doesn't require the game to currently have OS foreground focus,
-    since calibration hides the bot's own window (and briefly shows a
-    capture overlay) rather than necessarily leaving the game focused at
-    the exact instant a screenshot is taken.
-
-    Prefers whichever window currently has OS focus, if it's the game's --
-    the most direct available signal of "this is the window actually being
-    looked at right now," and immune to a same-process launcher/overlay
-    window ever being mistaken for the main one the way a pure size-based
-    heuristic could be. Only when the game isn't currently focused (as at
-    calibration time, per above) does this fall back to enumerating every
-    top-level window and keeping whichever visible, non-minimized one
-    (owned by the game's pid) has the largest client area."""
+    Doesn't require focus, since calibration may not leave the game focused.
+    Prefers the focused window if it is the game's (so a same-process launcher
+    isn't mistaken for it), else the game's largest visible window."""
     pid = _game_pid()
     if not pid:
         return None
@@ -296,16 +236,8 @@ def _game_window_client_rect_win32(pid):
 
 
 # ---- Linux/X11 backend -----------------------------------------------------
-# EWMH (Extended Window Manager Hints) equivalents of the Win32 calls above:
-# _NET_ACTIVE_WINDOW/_NET_CLIENT_LIST replace GetForegroundWindow/EnumWindows,
-# _NET_WM_PID replaces GetWindowThreadProcessId, get_geometry()+
-# translate_coords() together replace GetClientRect+ClientToScreen, and
-# _NET_WM_STATE's "hidden" bit (plus the raw map_state) replaces IsIconic/
-# IsWindowVisible. Requires an EWMH-compliant window manager (KDE Plasma, as
-# used by SteamOS Desktop Mode, qualifies) and an actual X11 session --
-# there is no Wayland equivalent implemented here (see README's Steam Deck
-# section for why: global window queries like this are deliberately
-# restricted for unprivileged apps under Wayland).
+# EWMH equivalents of the Win32 calls above. Needs an EWMH window manager (e.g.
+# KDE Plasma) and an X11 session; Wayland restricts global window queries.
 
 def _x11_available() -> bool:
     if display is None:
@@ -339,11 +271,8 @@ def _x11_window_pid(d, window):
 
 
 def _x11_window_is_hidden(d, window) -> bool:
-    """True if the window manager currently reports this window as
-    "hidden" (its _NET_WM_STATE_HIDDEN bit is set) -- the EWMH equivalent
-    of IsIconic. Most modern window managers, minimizing a window sets
-    this state rather than unmapping it, so map_state alone (see
-    _x11_window_is_viewable) wouldn't catch it."""
+    """True if _NET_WM_STATE_HIDDEN is set (minimized). Most WMs set this
+    rather than unmapping, so map_state alone misses it."""
     value = _x11_get_property(d, window, "_NET_WM_STATE")
     if not value:
         return False
@@ -374,10 +303,7 @@ def _x11_client_list(d):
 
 
 def _client_rect_if_valid_x11(d, window, pid):
-    """X11 counterpart to _client_rect_if_valid -- same contract (None
-    unless `window` is a visible, non-minimized, sanely-sized top-level
-    window actually owned by `pid`), built from EWMH properties + raw X11
-    geometry instead of Win32 calls."""
+    """X11 counterpart to _client_rect_if_valid, with the same contract."""
     if window is None:
         return None
     if not _x11_window_is_viewable(window) or _x11_window_is_hidden(d, window):
@@ -392,9 +318,7 @@ def _client_rect_if_valid_x11(d, window, pid):
     if width <= 0 or height <= 0:
         return None
     try:
-        # python-xlib's dst.translate_coords(src, x, y) maps (x, y) in src's
-        # space into dst's -- so root.translate_coords(window, 0, 0) is this
-        # window's absolute on-screen origin, the X11 analogue of ClientToScreen.
+        # Window's absolute origin (the X11 analogue of ClientToScreen).
         coords = d.screen().root.translate_coords(window, 0, 0)
     except XError:
         return None

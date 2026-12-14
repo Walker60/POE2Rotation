@@ -1,16 +1,9 @@
 """Central theming: the app's one ttk theme, the style names the rest of the
 GUI uses, and the shared fonts.
 
-The colors match PoE MultiTool's main window, which is Qt's "windows11"
-style in dark mode: a #1e1e1e window, #2d2d2d lists, #2b2b2b buttons and
-inputs, white text, grey hints, and the user's Windows accent color for
-checkboxes, focus and selection (read from the registry the way Qt does,
-see _windows_accent). The title bar is drawn dark by Windows itself (see
-style_title_bar), as Qt asks it to for MultiTool.
-
-There is a single dark theme (no light mode). It is built on ttk's "clam"
-base, the stock theme that can be fully recoloured with plain
-Style().configure() calls.
+A single dark theme matching PoE MultiTool's main window (Qt "windows11"
+style, dark mode), using the user's Windows accent color. Built on ttk's
+"clam", which can be fully recoloured with Style().configure().
 
 Custom styles layered on top:
   Accent.TButton       primary actions (accent-colored button)
@@ -336,7 +329,7 @@ def style_title_bar(window) -> None:
         import ctypes
         from ctypes import wintypes
         if window.overrideredirect():
-            return  # no title bar (the screen-region picker overlays)
+            return  # borderless window, no title bar
         hwnd = ctypes.windll.user32.GetParent(window.winfo_id())
         if not hwnd:
             return

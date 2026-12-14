@@ -6,19 +6,10 @@ from poe2bot.hotkeys import display_name
 
 
 class HotkeyMapWindow(tk.Toplevel):
-    """A read-only snapshot table of every rotation's hotkey/cancel/reset/
-    pause keys across every folder -- not just whichever the Active Folder
-    currently scopes live. A same-key conflict between two rotations in
-    different folders is real (it'll misbehave the moment either becomes
-    in-scope) even though HotkeysMixin only ever warns about same-folder
-    sharing at the moment a NEW hotkey is bound (see
-    HotkeysMixin._confirm_hotkey_share_if_needed) -- this surfaces it
-    immediately instead, however it was introduced (e.g. editing a Folder
-    field, or two rotations independently choosing the same key from
-    different folders). Any key value used more than once anywhere in the
-    table (any role, any rotation) is marked, since intentional trigger-key
-    sharing looks identical to an accidental Cancel/Reset/Pause collision
-    at a glance otherwise."""
+    """Read-only table of every rotation's hotkey/cancel/reset/pause keys
+    across all folders, not just the Active Folder. Any key used more than
+    once, in any role, is marked, so cross-folder collisions that binding-time
+    warnings miss are visible."""
 
     def __init__(self, master):
         super().__init__(master)
@@ -60,9 +51,7 @@ class HotkeyMapWindow(tk.Toplevel):
         geometry.size_window_to_contents(self, min_width=640, min_height=360)
 
     def refresh(self):
-        """Rebuilds the table from master.rotations as it stands right now
-        -- a snapshot, not a live view; call again (or click Refresh) after
-        rotations change."""
+        """Rebuilds the table from master.rotations (a snapshot, not live)."""
         self.tree.delete(*self.tree.get_children())
         rotations = self._master.rotations
         key_counts = {}

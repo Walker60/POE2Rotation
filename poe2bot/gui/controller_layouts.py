@@ -1,16 +1,8 @@
-"""Per-controller-type button labels/layout for gui/controller_map_window.py's
-click-to-choose button picker -- the alternative to physically pressing a
-real controller, which is the only reliable way to bind a Steam Deck's own
-built-in controls today (they're normally owned by Steam Input and never
-reach evdev unless poe2bot itself is launched through Steam -- see README's
-Steam Deck section).
+"""Button labels and layout per controller type for ControllerMapWindow.
 
-Both layouts below encode the exact same sixteen names controller.py's
-virtual Xbox 360 pad understands (poe2bot.controller.VALID_BUTTON_NAMES) --
-Xbox and Steam Deck differ only in what each physical button is CALLED (e.g.
-the Deck's shoulder buttons read L1/R1/L2/R2 and its two menu buttons read
-View/Menu, where an Xbox controller reads LB/RB/LT/RT and Back/Start), never
-in which sixteen buttons exist or what a chosen button actually does.
+Both layouts use the same sixteen button names
+(poe2bot.controller.VALID_BUTTON_NAMES); only the labels differ (e.g. the
+Deck's L1/R1/L2/R2 and View/Menu vs. Xbox LB/RB/LT/RT and Back/Start).
 """
 
 CONTROLLER_TYPE_LABELS = {
@@ -26,11 +18,8 @@ def controller_type_from_label(label: str) -> str:
     return "xbox"
 
 
-# Each group is (title, buttons), where buttons is a tuple of
-# (button_name, display_label, grid_row, grid_col) -- grid_row/col position
-# the button within its own LabelFrame so buttons belonging to the same
-# physical part of the controller (the D-Pad's plus shape, the face buttons'
-# diamond) are laid out that way here too, rather than in an arbitrary row.
+# Each group is (title, ((button_name, label, grid_row, grid_col), ...)); the
+# grid positions mirror the physical shape (D-Pad cross, face-button diamond).
 _DPAD = ("D-Pad", (
     ("dpad_up", "↑", 0, 1),
     ("dpad_left", "←", 1, 0),

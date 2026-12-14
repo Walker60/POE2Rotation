@@ -6,10 +6,8 @@ STATUS_LABELS = {
     "resetting": " (resetting)",
 }
 
-# Per-status accent colors, shared by the Activity window's pane indicators
-# and the rotation list's row tinting -- None means "no tint" (idle). Taken
-# from the PoE MultiTool palette (poe2bot/gui/theme.py's PALETTE), kept as
-# plain hex here so this stays a tiny, dependency-free module.
+# Per-status accent colors for the Activity window and rotation list; None =
+# no tint. Hex copies of theme.PALETTE colors so this module has no imports.
 STATUS_COLORS = {
     "idle": None,
     "running": "#6bd48a",         # green

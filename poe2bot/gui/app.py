@@ -36,17 +36,17 @@ from poe2bot.gui.gate_editor import GateEditorMixin
 from poe2bot.gui.action_labels import ACTION_LABELS
 from poe2bot.gui.hotkeys_ui import HotkeysMixin
 from poe2bot.gui.autosave import AutosaveMixin
+from poe2bot.gui.undo import UndoMixin
 from poe2bot.gui.updater_ui import UpdaterMixin
 from poe2bot.gui.controller_driver_ui import ControllerDriverMixin
-from poe2bot.gui.widgets import CollapsibleSection, make_scrollable_area
+from poe2bot.gui.widgets import CollapsibleSection, Tooltip, make_scrollable_area
 from poe2bot.gui.constants import STATUS_COLORS
 
 log = get_logger()
 
 
 def _version_label() -> str:
-    """'v<version>' for packaged builds (see updater.current_version);
-    from a source checkout, the checkout's own SHA if git is available."""
+    """'v<version>' for packaged builds; 'dev <sha>' from a source checkout."""
     version = updater.current_version()
     if version != "dev":
         return f"v{version}"
@@ -62,7 +62,7 @@ def _version_label() -> str:
 
 class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
           CalibrationMixin, ConditionsMixin, ConditionGroupsMixin, SkillConditionGroupsMixin, GateEditorMixin,
-          HotkeysMixin, AutosaveMixin, UpdaterMixin, ControllerDriverMixin):
+          HotkeysMixin, AutosaveMixin, UndoMixin, UpdaterMixin, ControllerDriverMixin):
     def __init__(self):
         super().__init__()
         self.title(APP_TITLE)
@@ -71,11 +71,8 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         theme.apply_theme(self)
         self._app_icon = icon.set_app_icon(self)
 
-        # Any of these five saved (non-None) overrides config.py's own env-var-or-
-        # builtin default -- applied to the shared config module itself (not just
-        # kept as an App attribute) so every other module that reads config.XXX
-        # fresh (focus.py, executor.py, controller_input.py) picks it up too,
-        # without needing its own copy of this same load-time fallback logic.
+        # A saved value overrides config.py's default. Written back onto the config
+        # module below so modules that read config.XXX at use time see it too.
         self.game_process_name = state["game_process_name"] or config.GAME_PROCESS_NAME
         self.panic_key = state["panic_key"] or config.PANIC_KEY
         self.controller_min_tap_ms = (
@@ -83,17 +80,15 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
             else state["controller_min_tap_ms"])
         self.controller_index = (
             config.CONTROLLER_INDEX if state["controller_index"] is None else state["controller_index"])
-        # `is None`, not `or` -- False is a real, meaningful saved value here (unlike
-        # game_process_name/panic_key above, where only a truthy string is ever valid).
+        # `is None`, not `or`: False is a meaningful saved value.
         self.require_game_focus = (
             config.REQUIRE_GAME_FOCUS if state["require_game_focus"] is None else state["require_game_focus"])
-        # Unlike the four above, None is a genuinely valid, expected steady state here --
-        # "no Screen Grab Hotkey configured yet" -- not just "no override saved". See
-        # CalibrationMixin's screen-grab-hotkey methods (poe2bot/gui/calibration.py).
+        # For these two hotkeys None just means "not configured"; there is no config default.
         self.screen_grab_hotkey = state["screen_grab_hotkey"]
-        # Same steady-state meaning as screen_grab_hotkey above -- None means
-        # "no Start/Stop Hotkey configured yet". See _toggle_bot below.
         self.bot_toggle_hotkey = state["bot_toggle_hotkey"]
+        self.overlay_geometry = state["overlay_geometry"]
+        self.overlay_opacity_var = tk.DoubleVar(value=state["overlay_opacity"])
+        self.overlay_click_through_var = tk.BooleanVar(value=state["overlay_click_through"])
         config.GAME_PROCESS_NAME = self.game_process_name
         config.PANIC_KEY = self.panic_key
         config.CONTROLLER_MIN_TAP_MS = self.controller_min_tap_ms
@@ -107,9 +102,8 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         self.hotkey_map_window = None  # HotkeyMapWindow, created lazily on first "Show Hotkey Map..." click
         self.rotation_manager = RotationManager(
             on_status_change=self._queue_status, on_activity=self._queue_activity)
-        # panic_key passed explicitly (not left to HotkeyManager's own default arg)
-        # since that default was captured at hotkeys.py's import time -- before
-        # the override above ever had a chance to apply.
+        # panic_key passed explicitly: HotkeyManager's default arg was bound at
+        # import time, before the saved override above applied.
         self.hotkey_manager = HotkeyManager(
             self.rotation_manager, panic_key=self.panic_key, screen_grab_hotkey=self.screen_grab_hotkey,
             bot_toggle_hotkey=self.bot_toggle_hotkey,
@@ -120,84 +114,58 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         self.active_device = state["active_device"]  # "keyboard" or "controller"
         self.controller_type = state["controller_type"]  # "xbox" or "steam_deck" -- see controller_layouts.py
 
-        # See controller.warm_up's own docstring for the hot-plug-timing problem this
-        # avoids. Always attempted on Linux (harmless/silent if it fails); on Windows,
-        # only once Active Device is already Controller, so a keyboard-only user is
-        # never handed an unasked-for virtual Xbox controller device (or ViGEmBus
-        # dependency) just for starting the app. Threaded so a slow/failed setup never
-        # delays the window actually appearing.
+        # Create the virtual pad early (see controller.warm_up for the hot-plug timing
+        # issue). On Windows only in Controller mode, so keyboard users never get a
+        # virtual Xbox pad. Threaded so a slow setup can't delay the window.
         if sys.platform != "win32" or self.active_device == "controller":
             threading.Thread(target=controller.warm_up, daemon=True).start()
-        # See controller.py's own module docstring for what passthrough mode is
-        # and why it exists -- both platforms, straight from Active Device's
-        # saved value, so a rotation's own button presses are already merging
-        # with the real controller's live state from the moment the window
-        # opens, not just after the user later flips Active Device by hand.
+        # Passthrough (see controller.py) follows Active Device from startup.
         controller.set_passthrough_enabled(self.active_device == "controller")
 
         self.rotations = {}          # name -> Rotation, mirrors what's on disk
         self.editing_original_name = None    # name of rotation being edited, or None if new/unsaved
         self.editing_steps = []              # working list[Step] for the form
+        self._undo_stack = []                 # step-list snapshots -- see UndoMixin
+        self._redo_stack = []
+        self._undo_baseline = None
         self.pending_hotkey = None            # hotkey chosen in this edit session (may be unchanged)
         self.pending_cancel_key = None        # cancel key chosen in this edit session (may be unchanged)
         self.pending_reset_key = None         # reset key chosen in this edit session (may be unchanged)
         self.pending_pause_key = None         # pause key chosen in this edit session (may be unchanged)
-        # The other device's (hotkey, cancel, reset, pause) for a form not yet backed by a
-        # saved rotation -- see AutosaveMixin._build_rotation_from_form.
+        # The other device's (hotkey, cancel, reset, pause) for an unsaved form.
         self.pending_alt_keys = (None, None, None, None)
-        # A Settings Bind... capture thread is in flight -- SettingsWindow builds those
-        # buttons disabled while set, so reopening it can't start a second capture.
+        # A Settings Bind... capture is in flight; blocks starting a second one.
         self._bot_toggle_capture_busy = False
         self._screen_grab_capture_busy = False
-        # Snapshot of the form's core fields as of the last _on_select_step -- lets
-        # Add Step/Add Sleep tell whether the user has touched them since selecting
-        # (see _discard_selected_step_edits).
+        # Form's core fields as of the last step selection, to detect user edits.
         self._selected_step_core_snapshot = None
-        self._autosave_suppress_depth = 0     # >0 while code (not the user) is populating a
-                                               # tracked field -- see AutosaveMixin._autosave_suppressed
-        self._autosave_after_id = None        # pending debounced _autosave() call, or None --
-                                               # see AutosaveMixin._schedule_autosave
-        self._steps_tree_row_objs = {}        # steps-tree iid -> the Step/group object rendered there by the
-                                               # last _refresh_steps_tree, so a manual row collapse/expand can be
-                                               # re-attached to the right object (by identity) even after a reorder
-        self._step_clipboard = []             # list[Step], set by Copy -- lives on the App, so it
-                                               # survives switching rotations (enables cross-rotation paste)
-        self._condition_clipboard = []        # list[Condition], set by Copy Conditions -- same
-                                               # cross-rotation-paste lifetime as _step_clipboard above
+        self._bulk_step_refs = None           # Steps shown together when several are selected --
+        self._bulk_step_baseline = None       # see StepEditorMixin._populate_bulk_step_form
+        self._autosave_suppress_depth = 0     # >0 while code (not the user) fills tracked fields
+        self._autosave_after_id = None        # pending debounced _autosave() call, or None
+        self._steps_tree_row_objs = {}        # steps-tree iid -> Step/group object (by identity, survives reorder)
+        self._step_clipboard = []             # list[Step]; on the App so paste works across rotations
+        self._condition_clipboard = []        # list[Condition]; same lifetime as _step_clipboard
         self._drag_candidate = None    # list[(step_idx, cond_idx_or_None)] being dragged, or None
         self._drag_active = False      # True once the mouse has moved past the drag threshold
         self._drag_start_xy = (0, 0)
         self._drop_target_iid = None   # currently tag-highlighted row during a drag, if any
-        self._selected_step_ref = None        # the actual Step object currently loaded into the
-                                               # Selected Step form, or None -- tracked by identity
-                                               # (not index) so navigating to a different tree row
-                                               # can auto-commit an in-progress edit onto the right
-                                               # object even after a reorder (see _on_select_step)
-        self._selected_group_ref = None       # the actual ConditionGroup object currently loaded
-                                               # into the Rotation Conditions section's fields, or
-                                               # None -- mutually exclusive with _selected_step_ref
-        self._selected_skill_group_ref = None  # the actual SkillConditionGroup object currently loaded
-                                                # into the Skill Condition Groups section's fields, or
-                                                # None -- mutually exclusive with _selected_group_ref
-        self._section_collapse_overrides = {}  # id(step) -> {"conditions": bool}, in-session only
-                                                # (not persisted) manual override of the Conditions
-                                                # section's smart per-step default
-        self._gate_editor_kind = None      # None/"condition"/"skill_group"/"rotation_group" -- whichever
-                                            # kind the unified Conditions detail editor is currently
-                                            # showing -- see GateEditorMixin, poe2bot/gui/gate_editor.py
-        self._gate_editor_obj = None       # the object the gate editor is currently showing -- see
-                                            # GateEditorMixin._apply_pending_gate_edits
+        # The objects loaded into the editor, tracked by identity (not index) so an
+        # in-progress edit commits to the right object even after a reorder. At most
+        # one of the three is set.
+        self._selected_step_ref = None         # Step in the Selected Step form
+        self._selected_group_ref = None        # ConditionGroup (Section Gate)
+        self._selected_skill_group_ref = None  # SkillConditionGroup (Condition Group)
+        self._section_collapse_overrides = {}  # id(step) -> {"conditions": bool}; session-only manual override
+        self._gate_editor_kind = None      # None/"condition"/"skill_group"/"rotation_group" -- see GateEditorMixin
+        self._gate_editor_obj = None       # the object the gate editor is showing
         self._gate_editor_nested = False   # only meaningful when _gate_editor_kind == "condition"
         self.rotation_filter_var = tk.StringVar()  # substring filter for the rotation list
-        self._rotation_filter_after_id = None  # pending debounced _refresh_rotation_tree() call, or
-                                                # None -- see _on_rotation_filter_key_release
-        self._calibration_hint_shown = False  # show the "here's how calibration works" popup
-                                               # at most once per session -- see CalibrationMixin
-        self._no_gamepad_hint_shown = False  # show the "evdev sees no gamepad-like device" popup
-                                              # at most once per session -- see HotkeysMixin
-        self._last_calib_rect = None  # (left, top, width, height) of the game window's client area as of
-                                       # the most recent screenshot, or None -- see CalibrationMixin._calib_size_kwargs
-        self._grab_waiting_dialog = None      # the "Waiting for Screen Grab" Toplevel, or None -- see CalibrationMixin
+        self._rotation_filter_after_id = None  # pending debounced _refresh_rotation_tree() call, or None
+        self._calibration_hint_shown = False  # once-per-session calibration help popup
+        self._no_gamepad_hint_shown = False  # once-per-session "evdev sees no gamepad" popup
+        self._last_calib_rect = None  # game client rect (left, top, width, height) at the last screenshot
+        self._grab_waiting_dialog = None      # the "Waiting for Screen Grab" Toplevel, or None
         self._pending_grab_capture_fn = None  # the capture to run once the screen grab hotkey fires, or None
         self._pending_grab_cancel_fn = None  # run if the screen grab wait is cancelled, or None
 
@@ -214,23 +182,18 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
     # ---- startup -----------------------------------------------------
 
     def _persist_app_state(self):
-        """Writes every currently-in-effect app-wide preference to
-        app_state.json in one call -- the single place that lists all of
-        them, so adding a new one only means updating this method and
-        app_state.py, not hunting down every save_state(...) call site."""
+        """Writes every app-wide preference to app_state.json. The one place
+        that lists them all."""
         app_state.save_state(
             self.active_folder, self.active_device, self.controller_type, "dark",
             self.game_process_name, self.panic_key,
             self.controller_min_tap_ms, self.controller_index, self.require_game_focus,
-            self.screen_grab_hotkey, self.bot_toggle_hotkey)
+            self.screen_grab_hotkey, self.bot_toggle_hotkey,
+            self.overlay_geometry, round(self.overlay_opacity_var.get(), 2), self.overlay_click_through_var.get())
 
     def _load_rotations_from_disk(self) -> bool:
-        """Loads every rotation file into self.rotations, returning whether
-        any rotation file failed to parse -- storage.load_all_rotations_and_check()
-        does the walk+parse pass once and reports both, so the startup-only
-        template sweep right after (see __init__) doesn't have to redo that
-        same full walk+parse again just to answer the same question (see
-        ConditionsMixin._sweep_templates's known_unparseable parameter)."""
+        """Loads every rotation file into self.rotations. Returns whether any
+        failed to parse, so the template sweep needn't re-parse to find out."""
         rotations, has_unparseable = storage.load_all_rotations_and_check()
         for name, rotation in rotations.items():
             self.rotations[name] = rotation
@@ -245,20 +208,13 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         return folder_in_scope(folder, self.active_folder)
 
     def _rotation_hotkeys_should_be_live(self, rotation: Rotation) -> bool:
-        """True if `rotation`'s hotkeys should currently be bound: its folder
-        is in the Active Folder's scope AND it hasn't been disabled via its
-        own Enabled checkbox. Everywhere hotkey binding used to be gated on
-        _folder_in_scope(rotation.folder) alone now also checks
-        rotation.enabled, so disabling a rotation frees its keys up for
-        another rotation to use exactly the way an out-of-scope one already
-        does."""
+        """True if `rotation`'s hotkeys should be bound: in Active Folder scope
+        and Enabled. Unbound keys are free for other rotations to use."""
         return self._folder_in_scope(rotation.folder) and rotation.enabled
 
     def _known_folder_prefixes(self) -> list:
-        """Every folder path AND all of its ancestor prefixes, across every
-        loaded rotation -- so a character organized as "Warrior/Boss" +
-        "Warrior/Farm" with nothing directly in "Warrior" can still be
-        picked as one combined Active Folder scope."""
+        """Every rotation folder plus its ancestors, so "Warrior" is pickable as
+        an Active Folder even if only "Warrior/Boss" holds rotations."""
         prefixes = set()
         for rotation in self.rotations.values():
             if not rotation.folder:
@@ -269,12 +225,9 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         return sorted(prefixes)
 
     def _bind_rotation_hotkeys(self, rotation: Rotation):
-        """Applies rotation's own already-saved hotkey/cancel/reset/pause
-        fields to HotkeyManager -- used at load time and whenever a
-        rotation newly enters the active folder's scope. bind() (unlike
-        set_*_key) isn't falsy-safe -- an unguarded bind(None, name) leaks
-        a permanent, never-matching keyboard hook -- so the trigger key
-        alone needs the truthiness guard."""
+        """Registers rotation's saved hotkey/cancel/reset/pause keys with
+        HotkeyManager. bind(None, ...) would leak a never-matching keyboard
+        hook, so the trigger key must be guarded."""
         if rotation.hotkey:
             try:
                 self.hotkey_manager.bind(rotation.hotkey, rotation.name)
@@ -288,25 +241,17 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
             self.hotkey_manager.set_pause_key(rotation.name, rotation.pause_key)
 
     def _clear_rotation_hotkeys(self, name: str):
-        """Releases every live HotkeyManager registration for `name` --
-        trigger, cancel, reset, and pause alike -- without touching the
-        Rotation object's own saved fields (those stay exactly as
-        persisted; this only affects what's currently enforced). Safe to
-        call even if nothing is currently bound."""
+        """Releases all live registrations for `name`; the Rotation's saved
+        keys are untouched. Safe if nothing is bound."""
         self.hotkey_manager.unbind(name)
         self.hotkey_manager.set_cancel_key(name, None)
         self.hotkey_manager.set_reset_key(name, None)
         self.hotkey_manager.set_pause_key(name, None)
 
     def _reconcile_hotkey_scope(self, rotation: Rotation, was_active: bool):
-        """Call after rotation.folder or rotation.enabled changes, or after
-        self.active_folder changes, to bring HotkeyManager's live
-        registrations in line with whichever of those currently determines
-        whether `rotation`'s hotkeys should be live (see
-        _rotation_hotkeys_should_be_live). Newly-inactive rotations get
-        stopped (if running) and unbound; newly-active rotations get
-        (re-)bound from their own already-saved fields -- no retyping
-        needed either way."""
+        """Call after rotation.folder/enabled or active_folder changes.
+        Newly inactive rotations are stopped and unbound; newly active ones
+        are bound from their saved keys."""
         now_active = self._rotation_hotkeys_should_be_live(rotation)
         if was_active and not now_active:
             self.rotation_manager.cancel(rotation.name)
@@ -329,9 +274,8 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
 
     @staticmethod
     def _swap_device_keys(rotation: Rotation):
-        """Swaps every keyboard<->controller field pair of `rotation` in
-        place (hotkey/cancel/reset/pause and every step's key). Its own
-        inverse."""
+        """Swaps every keyboard<->controller key pair of `rotation` in place.
+        Its own inverse."""
         rotation.hotkey, rotation.alt_hotkey = rotation.alt_hotkey, rotation.hotkey
         rotation.cancel_key, rotation.alt_cancel_key = rotation.alt_cancel_key, rotation.cancel_key
         rotation.reset_key, rotation.alt_reset_key = rotation.alt_reset_key, rotation.reset_key
@@ -343,17 +287,12 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         new_device = self.active_device_var.get()
         if new_device == self.active_device:
             return
-        # Save any pending edit BEFORE swapping: flushed afterward (by the
-        # _load_rotation_into_form below), it would combine the form's pre-swap
-        # hotkey/steps with the already-swapped alt_* fields -- hotkey ==
-        # alt_hotkey, and the other device's keys lost. An unsaveable edit is
-        # confirmed first, same as leaving the rotation.
+        # Save any pending edit BEFORE swapping; flushed afterward it would mix the
+        # form's pre-swap keys with the swapped alt_* fields and lose a device's keys.
         if not self._confirm_leave_unsaveable_rotation():
             self.active_device_var.set(self.active_device)
             return
-        # Avoid swapping a step's key (or a rotation's hotkey) out from under
-        # a RotationRunner mid-fire -- the object mutated below is the exact
-        # same one a running thread reads -- so wait for them to finish too.
+        # Runners read these same objects, so stop and join them before mutating.
         self.rotation_manager.stop_all()
         self.rotation_manager.join_all()
         swapped = []
@@ -362,9 +301,8 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
             try:
                 storage.save_rotation(rotation)
             except OSError as e:
-                # Roll back: un-swap everything (this one's file was never
-                # replaced -- save_rotation writes a temp file first) and stay
-                # on the old device.
+                # Roll back and stay on the old device. This file was never
+                # replaced (save_rotation writes a temp file first).
                 self._swap_device_keys(rotation)
                 not_restored = []
                 for done in swapped:
@@ -396,22 +334,15 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
             self._swap_unsaved_form_device_keys()
         self._persist_app_state()
         self._refresh_rotation_tree()
-        # Same hot-plug-timing reasoning as __init__'s own warm_up() call (see
-        # controller.warm_up's docstring) -- switching into Controller mode mid-session,
-        # with the game already running, is exactly the scenario that call at startup
-        # can't cover on its own. _get_pad() is already cached, so this is an instant
-        # no-op if __init__ (Linux, or Windows already in Controller mode) got there first.
+        # Same warm-up as __init__, for switching to Controller mid-session on
+        # Windows. A no-op if the pad already exists.
         if self.active_device == "controller" and sys.platform == "win32":
             threading.Thread(target=controller.warm_up, daemon=True).start()
-        # See controller.py's own module docstring for passthrough mode -- toggled
-        # live here so switching device mid-session (game already running) takes
-        # effect immediately, the same as the startup call in __init__.
         controller.set_passthrough_enabled(self.active_device == "controller")
 
     def _swap_unsaved_form_device_keys(self):
-        """The Active Device swap for a form with no saved rotation behind it
-        (new/copied/imported, not yet saved): swaps editing_steps' keys and
-        pending_* with pending_alt_keys, then reshows them."""
+        """Active Device swap for an unsaved form: swaps editing_steps' keys
+        and pending_* with pending_alt_keys, then redisplays them."""
         for step in iter_steps(self.editing_steps):
             step.key, step.alt_key = step.alt_key, step.key
         current = (self.pending_hotkey, self.pending_cancel_key, self.pending_reset_key, self.pending_pause_key)
@@ -429,10 +360,8 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
             self._refresh_steps_tree()
 
     def _on_require_game_focus_changed(self):
-        """Live -- config.REQUIRE_GAME_FOCUS is read fresh by
-        RotationRunner._wait_for_focus_or_stop() on every step/group, so a
-        rotation already running picks this up on its very next check, no
-        restart/re-bind needed."""
+        """Takes effect live: runners read config.REQUIRE_GAME_FOCUS on every
+        step."""
         new_value = self.require_game_focus_var.get()
         if new_value == self.require_game_focus:
             return
@@ -441,10 +370,8 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         self._persist_app_state()
 
     def _on_controller_type_changed(self, _event=None):
-        """Purely cosmetic -- picks which labels/layout the step editor's
-        Map Controller Button window shows (see controller_layouts.py), not
-        which real device is read or which button names get encoded into a
-        step's Key field. Nothing needs re-binding or re-registering."""
+        """Cosmetic only: picks the labels/layout the Map Controller Button
+        window shows. Stored button names are unaffected."""
         new_type = controller_type_from_label(self.controller_type_var.get())
         if new_type == self.controller_type:
             return
@@ -453,11 +380,8 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
 
     def _on_advanced_settings_changed(self, game_process_name: str, panic_key: str,
                                        controller_min_tap_ms: int, controller_index: int):
-        """Applies and persists a new Target Process Name/Panic Key/
-        Controller Min Tap/Controller Index -- called from SettingsWindow
-        only after it's already validated all four parse correctly. Every
-        one of these takes effect immediately, live, without restarting the
-        app; see poe2bot/config.py for what each one actually controls."""
+        """Applies and persists the Advanced settings, already validated by
+        SettingsWindow. All take effect live."""
         if panic_key != self.panic_key:
             conflicts = self.hotkey_manager.bound_to(panic_key)
             if conflicts:
@@ -493,10 +417,7 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
     # ---- widget layout -------------------------------------------------
 
     def _build_widgets(self):
-        # Each _build_*_section below packs into the window/scroll_body left to
-        # right / top to bottom as it's called -- split out of one originally
-        # ~420-line method purely for readability, not because any section is
-        # reusable on its own; see each one's own docstring for what it owns.
+        # Order matters: each builder packs into the window/scroll_body as it runs.
         self._build_menu_bar()
         self._build_bottom_bar()
         self._build_rotation_list_panel()
@@ -508,42 +429,27 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         self._build_gate_editor_section(scroll_body)
 
     def _build_bottom_bar(self):
-        """The Stop/Start Bot button, its status label, and the Settings...
-        button -- the full-width strip along the bottom of the window."""
-        # Packed first (before left/right below) and side="bottom", so it claims a
-        # full-width strip at the bottom of the window while the cavity still has
-        # its full width -- packing it last (as originally written) let the
-        # side="left" panels' cavity carving claim the full window width first,
-        # squeezing this bar into a thin sliver instead of spanning edge-to-edge
-        # (verified empirically: mixing pack sides only behaves as expected when
-        # the differently-sided widget is packed before its same-axis siblings).
+        """The full-width bottom strip: Stop/Start Bot, status, version, Settings."""
+        # Must be packed before the side="left" panels, or they take full-height
+        # columns and leave this bar only a sliver of width.
         bottom = ttk.Frame(self, padding=8)
         bottom.pack(side="bottom", fill="x")
         self.toggle_btn = ttk.Button(bottom, text="Stop Bot", command=self._toggle_bot)
         self.toggle_btn.pack(side="left")
         self.status_var = tk.StringVar(value="Bot running. Hotkeys are live.")
         ttk.Label(bottom, textvariable=self.status_var).pack(side="left", padx=8)
-        # Bound to the "Keyboard"/"Controller" radio buttons in SettingsWindow --
-        # created here, unconditionally, since _on_active_device_changed reads it
-        # regardless of whether Settings has ever been opened this session.
+        # Settings widgets bind to these vars; owned here so they exist before
+        # Settings is ever opened and survive it being closed.
         self.active_device_var = tk.StringVar(value=self.active_device)
-        # Same reasoning as active_device_var above -- bound to SettingsWindow's
-        # "Controller type" Combobox, but owned here so it (and therefore
-        # self.controller_type) survives Settings being closed and reopened.
         self.controller_type_var = tk.StringVar(value=CONTROLLER_TYPE_LABELS[self.controller_type])
-        # Same reasoning again -- bound to SettingsWindow's "Require game focus"
-        # Checkbutton.
         self.require_game_focus_var = tk.BooleanVar(value=self.require_game_focus)
         ttk.Label(bottom, text=_version_label(), style=theme.FOOTER_LABEL_STYLE).pack(
             side="right", padx=(8, 0), anchor="s")
         ttk.Button(bottom, text="Settings...", command=self._on_show_settings_clicked).pack(side="right")
 
     def _build_menu_bar(self):
-        """A File menu like PoE MultiTool's: Settings, Check for updates
-        (packaged builds only, see updater.IS_SUPPORTED) and Quit. Built as a
-        themed in-window bar (a ttk.Menubutton) rather than a native Tk
-        menubar, because Windows draws the native one in the system's light
-        colors and Tk can't change that."""
+        """File and Edit menus. An in-window bar of ttk.Menubuttons rather than a
+        native menubar, which Windows always draws in light colors."""
         bar = ttk.Frame(self, style=theme.MENU_BAR_STYLE, padding=(4, 2))
         bar.pack(side="top", fill="x")
         file_button = ttk.Menubutton(bar, text="File", style=theme.MENU_BUTTON_STYLE)
@@ -556,14 +462,21 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         file_menu.add_separator()
         file_menu.add_command(label=f"Quit {theme.APP_TITLE}", accelerator="Ctrl+Q", command=self._on_close)
         file_button.configure(menu=file_menu)
+        edit_button = ttk.Menubutton(bar, text="Edit", style=theme.MENU_BUTTON_STYLE)
+        edit_button.pack(side="left")
+        edit_menu = tk.Menu(edit_button, tearoff=0, **theme.menu_colors())
+        edit_menu.add_command(label="Undo", accelerator="Ctrl+Z", command=self._on_undo)
+        edit_menu.add_command(label="Redo", accelerator="Ctrl+Y", command=self._on_redo)
+        edit_button.configure(menu=edit_menu)
+        for sequence in ("<Control-z>", "<Control-Z>"):
+            self.bind(sequence, self._on_redo if sequence == "<Control-Z>" else self._on_undo)
+        self.bind("<Control-y>", self._on_redo)
         self.bind("<Control-comma>", lambda _e: self._on_show_settings_clicked())
         self.bind("<Control-q>", lambda _e: self._on_close())
         self.bind("<Control-Q>", lambda _e: self._on_close())
 
     def _build_rotation_list_panel(self):
-        """The left-hand column: Active Folder scope combo, the name filter,
-        the rotation/folder tree itself, and the New Folder/New Rotation/
-        Copy/Delete buttons."""
+        """Left column: Active Folder, filter, rotation tree and its buttons."""
         left = ttk.Frame(self, padding=8)
         left.pack(side="left", fill="y")
 
@@ -621,9 +534,8 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
             side="left", expand=True, fill="x")
 
     def _build_rotation_form_header(self) -> ttk.Frame:
-        """The right-hand panel's always-visible header: Name/Folder/Mode
-        fields and the rotation-level inline error label. Returns `right`,
-        the panel every later _build_*_section call packs into."""
+        """The right panel's always-visible Name/Folder/Mode header. Returns the
+        right panel."""
         right = ttk.Frame(self, padding=8)
         right.pack(side="left", fill="both", expand=True)
 
@@ -659,28 +571,18 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         self.rotation_form_error_var = tk.StringVar(value="")
         self.rotation_form_error_label = ttk.Label(
             right, textvariable=self.rotation_form_error_var, foreground=theme.DANGER_COLOR)
-        # Not packed here -- only shown while there's an actual problem preventing
-        # a save, see AutosaveMixin._show_rotation_form_error/_clear_rotation_form_error.
+        # Packed only while a save is blocked -- see AutosaveMixin._show_rotation_form_error.
         return right
 
     def _build_editor_scroll_area(self, right: ttk.Frame) -> ttk.Frame:
-        """The scrollable body every section below (hotkeys, the steps list,
-        step fields, conditions) packs into -- together they can add up to
-        more space (vertically, and horizontally on a narrow/small screen --
-        e.g. the Steam Deck) than the window has. Name/Folder/Mode stay
-        outside this canvas (built by _build_rotation_form_header) so they're
-        always visible. Returns scroll_body, the frame every later section
-        packs into. See widgets.make_scrollable_area for the actual
-        Canvas + Scrollbar(s) mechanics, shared with SettingsWindow's own
-        scroll area."""
+        """Returns the scrollable frame the editor sections pack into. Scrolls
+        both ways because they can outgrow a small screen like the Steam Deck."""
         editor_canvas, scroll_body = make_scrollable_area(right, horizontal=True)
         self.editor_canvas = editor_canvas
         return scroll_body
 
     def _build_hotkeys_section(self, scroll_body: ttk.Frame):
-        """The collapsible "Hotkeys" section: the trigger/cancel/reset/pause
-        bind grid, reset delay, and pause behavior fields."""
-        # ---- key bindings: one compact grid instead of 4 near-duplicate rows ----
+        """The collapsible "Hotkeys" section: key bind grid, reset delay, pause behavior."""
         self.hotkey_label_var = tk.StringVar(value="(unbound)")
         self.cancel_key_label_var = tk.StringVar(value="(unbound)")
         self.reset_key_label_var = tk.StringVar(value="(unbound)")
@@ -707,9 +609,8 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
             btn = ttk.Button(keys_frame, text="Bind...", width=10, command=bind_cmd)
             btn.grid(row=row_i, column=2, padx=(0, 2), pady=4)
             setattr(self, spec["button_attr"], btn)
-            # "Map..." picks a controller button by clicking its name (see
-            # ControllerMapWindow) instead of physically pressing it -- the
-            # only reliable way to bind a Steam Deck's own built-in controls.
+            # "Map..." picks a controller button by name instead of pressing it --
+            # the only reliable way to bind a Steam Deck's built-in controls.
             map_btn = ttk.Button(keys_frame, text="Map...", width=8,
                                   command=lambda k=kind: self._on_map_key_clicked(k))
             map_btn.grid(row=row_i, column=3, padx=(0, 2), pady=4)
@@ -744,8 +645,7 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
                   style=theme.HINT_LABEL_STYLE).pack(side="left", padx=(8, 0))
 
     def _build_steps_tree(self, scroll_body: ttk.Frame):
-        """The Skill Steps tree itself (steps/groups/conditions rows), its
-        column headers, scrollbar, and drag/selection/copy-paste bindings."""
+        """The steps tree with its scrollbar and selection/drag/copy-paste bindings."""
         tree_frame = ttk.Frame(scroll_body)
         tree_frame.pack(fill="both", expand=True, pady=(8, 4))
         self.tree = ttk.Treeview(
@@ -760,19 +660,14 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         ):
             self.tree.heading(col, text=label)
             self.tree.column(col, width=width, anchor="center")
-        # A plain Treeview clips silently once its rows outgrow either its own
-        # `height` or a manually shrunk window (see _size_to_fit_contents's
-        # free-resize note above) -- a scrollbar makes the overflow reachable
-        # again instead of just invisible.
+        # Without a scrollbar, rows beyond `height` or a shrunk window are unreachable.
         tree_scroll = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=tree_scroll.set)
         self.tree.pack(side="left", fill="both", expand=True)
         tree_scroll.pack(side="right", fill="y")
         self.tree.bind("<<TreeviewSelect>>", self._on_select_step)
         self.tree.bind("<Double-1>", self._on_tree_double_click)
-        # Bound on the tree itself (not the window) so Ctrl+C/Ctrl+V/Delete still behave
-        # as normal text editing inside the Name/Key/etc. entries, which is where keyboard
-        # focus usually is instead -- these only fire while the tree itself has focus.
+        # Bound on the tree, not the window, so these keys still edit text in the entries.
         self.tree.bind("<Control-c>", lambda _e: self._on_copy_clicked())
         self.tree.bind("<Control-v>", lambda _e: self._on_paste_clicked())
         self.tree.bind("<Delete>", lambda _e: self._remove_selected_step())
@@ -785,9 +680,7 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         ttk.Separator(scroll_body, orient="horizontal").pack(fill="x", pady=(0, 8))
 
     def _build_step_fields_section(self, scroll_body: ttk.Frame):
-        """The collapsible "Skill Steps" section: Add/Copy/Paste/Remove/
-        Move/Disable buttons, and the Selected Step form's Name/Key/timing/
-        repeat fields."""
+        """The collapsible "Skill Steps" section: step buttons and the Selected Step form."""
         self.skill_steps_section = CollapsibleSection(scroll_body, title="Skill Steps", padding=6)
         self.skill_steps_section.pack(fill="x", pady=(0, 6))
         step_btns = ttk.Frame(self.skill_steps_section.body)
@@ -800,17 +693,23 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         ):
             kwargs = {"style": style} if style else {}
             ttk.Button(step_btns, text=text, command=cmd, **kwargs).pack(side="left", padx=(0, 4))
-        # Label toggles between "Disable Step"/"Enable Step" and the button is
-        # disabled entirely with nothing (or a condition group) selected -- see
-        # StepEditorMixin._update_toggle_step_enabled_button, called on every
-        # selection change to keep it in sync.
+        # Label and state follow the selection -- see _update_toggle_step_enabled_button.
         self.toggle_step_enabled_btn = ttk.Button(
             step_btns, text="Disable Step", state="disabled", command=self._on_toggle_step_enabled_clicked)
         self.toggle_step_enabled_btn.pack(side="left", padx=(0, 4))
 
-        step_fields_group = ttk.LabelFrame(self.skill_steps_section.body, text="Selected Step", padding=6)
-        self.step_fields_group = step_fields_group
-        step_fields_group.pack(fill="x", pady=(0, 6))
+        outer_fields_group = ttk.LabelFrame(self.skill_steps_section.body, text="Selected Step", padding=6)
+        self.step_fields_group = outer_fields_group
+        outer_fields_group.pack(fill="x", pady=(0, 6))
+        # Shown instead of the fields while no step is selected -- see
+        # StepEditorMixin._set_step_form_target.
+        self.step_form_placeholder = ttk.Label(
+            outer_fields_group, style=theme.HINT_LABEL_STYLE,
+            text="No step selected. Click a step in the list above to edit it, "
+                 "or click Add Step / Add Sleep to create one.")
+        self.step_form_placeholder.pack(anchor="w")
+        step_fields_group = ttk.Frame(outer_fields_group)
+        self.step_fields_body = step_fields_group
         self.step_name_var = tk.StringVar(value="Skill")
         self.step_key_var = tk.StringVar()
         self.step_delay_var = tk.StringVar(value="20")
@@ -825,11 +724,11 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         identity_row = ttk.Frame(step_fields_group)
         identity_row.pack(fill="x")
         ttk.Label(identity_row, text="Name").grid(row=0, column=0, sticky="w")
-        ttk.Entry(identity_row, textvariable=self.step_name_var, width=14).grid(
-            row=0, column=1, padx=(4, 12), sticky="w")
+        self.step_name_entry = ttk.Entry(identity_row, textvariable=self.step_name_var, width=14)
+        self.step_name_entry.grid(row=0, column=1, padx=(4, 12), sticky="w")
         ttk.Label(identity_row, text="Key").grid(row=0, column=2, sticky="w")
-        ttk.Entry(identity_row, textvariable=self.step_key_var, width=10).grid(
-            row=0, column=3, padx=(4, 8), sticky="w")
+        self.step_key_entry = ttk.Entry(identity_row, textvariable=self.step_key_var, width=10)
+        self.step_key_entry.grid(row=0, column=3, padx=(4, 8), sticky="w")
         self.map_step_key_btn = ttk.Button(
             identity_row, text="Map Controller Button", command=self._on_map_step_key_clicked)
         self.map_step_key_btn.grid(row=0, column=4, padx=(0, 4))
@@ -864,23 +763,14 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
 
         self.step_form_error_var = tk.StringVar(value="")
         self.step_form_error_label = ttk.Label(
-            step_fields_group, textvariable=self.step_form_error_var, foreground=theme.DANGER_COLOR)
-        # Not packed here -- only shown while there's an actual error, see _read_step_form.
+            outer_fields_group, textvariable=self.step_form_error_var, foreground=theme.DANGER_COLOR)
+        # Packed only while there's an error -- see _read_step_form.
 
     def _build_gate_editor_section(self, scroll_body: ttk.Frame):
-        """The single collapsible "Conditions" section: three separate,
-        genuinely different Add-button rows -- Add Image/Pixel/Timer
-        Condition + Copy/Paste Conditions (a step's own plain Conditions,
-        see poe2bot/gui/conditions.py), Add Skill Condition Group (see
-        poe2bot/gui/skill_condition_groups.py), Add Rotation Condition
-        (Image)/(Pixel) (a rotation-level ConditionGroup, called a "Rotation
-        Condition" in the UI to distinguish it from a Skill Condition
-        Group -- see poe2bot/gui/condition_groups.py) -- plus ONE shared
-        detail editor below them (Name/Action/Negate-or-Match-Logic/
-        Timeout-or-Hold+Delay/match summary) for whichever single
-        Condition/SkillConditionGroup/ConditionGroup is currently selected.
-        See GateEditorMixin (poe2bot/gui/gate_editor.py) for the populate/
-        apply/visibility logic this feeds."""
+        """The collapsible "Conditions" section: an Add menu (Conditions,
+        Condition Groups, Section Gates), Copy/Paste Conditions, and one
+        shared detail editor for the selected item. GateEditorMixin
+        (gate_editor.py) populates and applies it."""
         self.gate_editor_section = CollapsibleSection(
             scroll_body, title="Conditions", padding=6, start_collapsed=True,
             on_toggle=lambda collapsed: self._on_section_toggled("conditions", collapsed))
@@ -889,44 +779,39 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
 
         condition_btns = ttk.Frame(body)
         condition_btns.pack(fill="x")
-        ttk.Button(condition_btns, text="Add Image Condition...",
-                   command=self._on_add_image_condition_clicked).pack(side="left", padx=(0, 4))
-        ttk.Button(condition_btns, text="Add Pixel Condition...",
-                   command=self._on_add_pixel_condition_clicked).pack(side="left", padx=(0, 4))
-        ttk.Button(condition_btns, text="Add Timer Condition...",
-                   command=self._on_add_timer_condition_clicked).pack(side="left", padx=(0, 4))
-        ttk.Button(condition_btns, text="Copy Conditions",
-                   command=self._on_copy_conditions_clicked).pack(side="left", padx=(8, 4))
-        ttk.Button(condition_btns, text="Paste Conditions",
-                   command=self._on_paste_conditions_clicked).pack(side="left", padx=(0, 4))
-        ttk.Label(condition_btns,
-                  text="(with a condition selected, Add Image/Pixel/Timer Condition recalibrates it"
-                       " instead of adding a new one -- same as double-clicking it;"
-                       " use Move Up/Move Down in Skill Steps to reorder it)",
-                  style=theme.HINT_LABEL_STYLE).pack(side="left", padx=(8, 0))
-
-        skill_group_btns = ttk.Frame(body)
-        skill_group_btns.pack(fill="x", pady=(6, 0))
-        ttk.Button(skill_group_btns, text="Add Skill Condition Group",
-                   command=self._on_add_skill_condition_group_clicked).pack(side="left", padx=(0, 4))
-        ttk.Label(skill_group_btns,
-                  text="(combines several of this skill's own conditions with an All/Any rule and one"
-                       " shared Action -- select it, then use Add Image/Pixel/Timer Condition above to"
-                       " add conditions to it, or drag an existing condition onto its row)",
-                  style=theme.HINT_LABEL_STYLE).pack(side="left", padx=(8, 0))
-
-        group_btns = ttk.Frame(body)
-        group_btns.pack(fill="x", pady=(6, 0))
-        ttk.Button(group_btns, text="Add Rotation Condition (Image)...",
-                   command=self._on_add_image_condition_group_clicked).pack(side="left", padx=(0, 4))
-        ttk.Button(group_btns, text="Add Rotation Condition (Pixel)...",
-                   command=self._on_add_pixel_condition_group_clicked).pack(side="left", padx=(0, 4))
-        ttk.Label(group_btns,
-                  text="(gates a whole block of steps at once -- select it, then Add Step/Add Sleep in"
-                       " Skill Steps, or drag an existing step onto it, to nest steps under it; drag a"
-                       " rotation condition onto another one's row to nest it inside; with one selected,"
-                       " these buttons recalibrate it instead of adding a new one)",
-                  style=theme.HINT_LABEL_STYLE).pack(side="left", padx=(8, 0))
+        add_button = ttk.Menubutton(condition_btns, text="Add \u25be")
+        add_button.pack(side="left", padx=(0, 4))
+        add_menu = tk.Menu(add_button, tearoff=0, **theme.menu_colors())
+        add_menu.add_command(label="Image Condition\u2026", command=self._on_add_image_condition_clicked)
+        add_menu.add_command(label="Pixel Condition\u2026", command=self._on_add_pixel_condition_clicked)
+        add_menu.add_command(label="Timer Condition\u2026", command=self._on_add_timer_condition_clicked)
+        add_menu.add_command(label="Condition Group (All / Any)", command=self._on_add_skill_condition_group_clicked)
+        add_menu.add_separator()
+        add_menu.add_command(label="Section Gate (Image)\u2026", command=self._on_add_image_condition_group_clicked)
+        add_menu.add_command(label="Section Gate (Pixel)\u2026", command=self._on_add_pixel_condition_group_clicked)
+        add_button.configure(menu=add_menu)
+        Tooltip(add_button,
+                "Conditions decide whether the selected step fires. A new one is added to the selected "
+                "step (or into the selected Condition Group). Adding never changes an existing "
+                "condition -- select it and use the Match buttons below for that.")
+        copy_btn = ttk.Button(condition_btns, text="Copy Conditions", command=self._on_copy_conditions_clicked)
+        copy_btn.pack(side="left", padx=(8, 4))
+        Tooltip(copy_btn, "Copies the selected condition rows (Ctrl/Shift-click to pick several). "
+                          "With only step rows selected, copies all of their conditions.")
+        paste_btn = ttk.Button(condition_btns, text="Paste Conditions", command=self._on_paste_conditions_clicked)
+        paste_btn.pack(side="left", padx=(0, 4))
+        Tooltip(paste_btn, "Adds a copy of the copied conditions to every selected step.")
+        help_label = ttk.Label(condition_btns, text="What are these?", style=theme.HINT_LABEL_STYLE,
+                               cursor="question_arrow")
+        help_label.pack(side="left", padx=(12, 0))
+        Tooltip(help_label,
+                "Condition -- an image, pixel or timer check on one step: it can make the step wait "
+                "for it, skip, or use a different hold time.\n\n"
+                "Condition Group -- several of a step's conditions combined with All or Any and one "
+                "shared Action. Select it, then Add, or drag conditions onto it.\n\n"
+                "Section Gate -- one image/pixel check that runs or skips a whole section of steps. "
+                "Select it and Add Step to put steps inside, or drag steps onto it; drag a gate onto "
+                "another to nest it.")
 
         ttk.Separator(body, orient="horizontal").pack(fill="x", pady=(8, 6))
 
@@ -951,9 +836,8 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         self.gate_negate_var = tk.BooleanVar(value=False)
         self.gate_negate_check = ttk.Checkbutton(
             name_row, text="Negate (invert the match)", variable=self.gate_negate_var)
-        # Packed/unpacked by _refresh_gate_extra_visibility -- only "condition" and
-        # "rotation_group" have a Negate of their own (a SkillConditionGroup's own
-        # Negate is per-child, not on the group itself -- see models.py).
+        # Packed by _refresh_gate_extra_visibility. A Condition Group has no Negate
+        # of its own (only its children do).
         self.gate_match_logic_frame = ttk.Frame(name_row)
         ttk.Label(self.gate_match_logic_frame, text="Require:").pack(side="left")
         self.gate_match_logic_var = tk.StringVar(value="All")
@@ -976,33 +860,57 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         ttk.Label(self.gate_hold_frame, text="Delay override (ms)").pack(side="left")
         self.gate_delay_var = tk.StringVar(value="")
         ttk.Entry(self.gate_hold_frame, textvariable=self.gate_delay_var, width=6).pack(side="left", padx=(2, 0))
-        # None of these three packed yet -- _refresh_gate_extra_visibility (see
-        # poe2bot/gui/gate_editor.py) shows whichever is relevant to the current
-        # kind/Action.
+        # Packed by _refresh_gate_extra_visibility per kind/Action.
         for gate_numeric_var in (self.gate_timeout_var, self.gate_hold_var, self.gate_delay_var):
             self._autosave_on_change(gate_numeric_var)
 
+        # What the selected condition matches, and buttons that change only that.
+        # Packed for "condition"/"rotation_group" by _refresh_gate_extra_visibility.
         self.gate_summary_row = ttk.Frame(body)
         self.gate_match_summary_var = tk.StringVar()
-        ttk.Label(self.gate_summary_row, textvariable=self.gate_match_summary_var).pack(side="left")
-        ttk.Label(self.gate_summary_row, text="  (double-click this row in the list to recalibrate its match)",
-                  style=theme.HINT_LABEL_STYLE).pack(side="left")
-        # Not packed here -- only shown for kind == "rotation_group".
+        summary_line = ttk.Frame(self.gate_summary_row)
+        summary_line.pack(fill="x")
+        ttk.Label(summary_line, text="Match:").pack(side="left")
+        ttk.Label(summary_line, textvariable=self.gate_match_summary_var).pack(side="left", padx=(4, 0))
+        # Match threshold (0-1), image/pixel only -- packed by _refresh_gate_match_buttons.
+        self.gate_confidence_frame = ttk.Frame(summary_line)
+        ttk.Label(self.gate_confidence_frame, text="Confidence").pack(side="left")
+        self.gate_confidence_var = tk.StringVar(value="0.90")
+        ttk.Entry(self.gate_confidence_frame, textvariable=self.gate_confidence_var, width=5).pack(
+            side="left", padx=(4, 0))
+        self._autosave_on_change(self.gate_confidence_var)
+        match_btns = ttk.Frame(self.gate_summary_row)
+        match_btns.pack(fill="x", pady=(4, 0))
+        self.gate_recapture_image_btn = ttk.Button(
+            match_btns, text="Recapture Image...", command=lambda: self._on_recapture_condition_clicked("image"))
+        self.gate_recapture_pixel_btn = ttk.Button(
+            match_btns, text="Recapture Pixel...", command=lambda: self._on_recapture_condition_clicked("pixel"))
+        self.gate_edit_timer_btn = ttk.Button(
+            match_btns, text="Edit Timer...", command=self._on_edit_timer_clicked)
+        self.gate_set_search_area_btn = ttk.Button(
+            match_btns, text="Set Search Area...", command=self._on_set_search_area_clicked)
+        self.gate_clear_search_area_btn = ttk.Button(
+            match_btns, text="Use Exact Spot", command=self._on_clear_search_area_clicked)
+        self.gate_match_buttons = (self.gate_recapture_image_btn, self.gate_recapture_pixel_btn,
+                                   self.gate_edit_timer_btn, self.gate_set_search_area_btn,
+                                   self.gate_clear_search_area_btn)
+        Tooltip(self.gate_recapture_image_btn, "Capture a new icon for this condition (keeps its Name/Action). "
+                                               "Double-clicking the row does the same.")
+        Tooltip(self.gate_recapture_pixel_btn, "Pick a new pixel for this condition (keeps its Name/Action).")
+        Tooltip(self.gate_set_search_area_btn, "Draw where the icon may appear, so it's still found if it "
+                                               "shifts. Keeps the captured icon.")
+        Tooltip(self.gate_clear_search_area_btn, "Match only the exact spot the icon was captured at.")
 
         self.gate_nested_hint_label = ttk.Label(
             body,
-            text="This condition is inside a Skill Condition Group -- its own Action/Timeout/Hold/Delay"
+            text="This condition is inside a Condition Group -- its own Action/Timeout/Hold/Delay"
                  " are ignored; the group's own Action (above) applies instead.",
             style=theme.HINT_LABEL_STYLE)
-        # Not packed here -- only shown for a condition nested inside a Skill
-        # Condition Group, see GateEditorMixin._refresh_gate_extra_visibility.
+        # Packed only for a condition inside a Condition Group.
 
         self.gate_form_error_var = tk.StringVar(value="")
         self.gate_form_error_label = ttk.Label(body, textvariable=self.gate_form_error_var, foreground=theme.DANGER_COLOR)
-        # Not packed here -- only shown while _apply_gate_numeric_fields (see
-        # poe2bot/gui/gate_editor.py) finds Wait timeout/Hold/Delay override invalid.
-
-    # ---- appearance -----------------------------------------------------------
+        # Packed only while _apply_gate_numeric_fields finds a field invalid.
 
     # ---- title ----------------------------------------------------------------
 
@@ -1013,24 +921,13 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
     # ---- save ---------------------------------------------------------------
 
     def _apply_pending_step_edits(self) -> bool:
-        """Writes the step-editing form's current contents back into whichever
-        step is currently selected (or owns the selected condition) -- called
-        on every keystroke via AutosaveMixin._autosave, as well as before a
-        mutating action (Paste/Move/drag-drop) so it can't silently discard
-        what's currently on screen. This is a different code path from the
-        auto-commit-on-navigate in StepEditorMixin._commit_previous_step_edits_if_changed:
-        that one fires when the selection is about to move to a *different*
-        step (and resolves the target by identity, since the tree selection
-        has already moved on by then); this one fires while the *same* step
-        is still selected. Applies via _update_step_row (patches just this
-        one row's tree label in place) rather than a full _refresh_steps_tree
-        rebuild, which would otherwise drop the tree's current selection on
-        every single keystroke -- see poe2bot/gui/autosave.py's module
-        docstring for why that matters here. Returns False (leaving the
-        inline field error up from _read_step_form) if the form doesn't
-        parse; True if there was nothing to apply (no step, or more than one
-        row, selected -- with several selected there's no single clear
-        target to apply the form to) or the apply succeeded."""
+        """Writes the step form back into the selected step. Runs on every
+        autosave and before Paste/Move/drag-drop. Patches only that tree row,
+        since a full refresh would drop the selection on every keystroke.
+        Returns False if the form doesn't parse (its inline error stays up),
+        else True, including when there is no single step to apply to."""
+        if self._bulk_step_refs:
+            return self._apply_bulk_step_edits()  # several steps shown at once
         selection = self.tree.selection()
         if not selection or len(selection) > 1:
             return True
@@ -1042,24 +939,18 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
             return True  # a condition group's own header row is selected -- no step form pending
         existing = self._steps_list_for(group_path)[step_idx]
         if existing is not self._selected_step_ref:
-            # The form isn't showing this step yet: <<TreeviewSelect>> arrives
-            # asynchronously, so right after a programmatic selection_set (Paste,
-            # drag-drop, Add...) the tree already points at the new row while the
-            # form still holds the previous step's values. Applying now would
-            # overwrite the new step with them. The select event repopulates the
-            # form momentarily; nothing is pending for this step until then.
+            # <<TreeviewSelect>> is async: after a programmatic selection_set the
+            # form still holds the previous step's values. Applying them here
+            # would overwrite the newly selected step.
             return True
         step = self._read_step_form(
             conditions=existing.conditions, is_new_step=False,
             original_key=existing.key, alt_key=existing.alt_key, enabled=existing.enabled)
         if step is None:
             return False
-        # In place, preserving identity -- so a manually collapsed/expanded tree
-        # row or CollapsibleSection override (both tracked by id(step)) doesn't
-        # spring back to its default state on every apply, even one with no
-        # actual field changes.
+        # In place, so per-step state keyed by id(step) (row/section collapse) survives.
         replace_step_fields(existing, step)
-        # Applied -- the form now matches the step, so Add Step won't treat it as a fresh edit.
+        # The form now matches the step, so Add Step won't treat it as a fresh edit.
         self._selected_step_core_snapshot = self._core_step_form_snapshot()
         self._update_step_row((group_path, step_idx))
         return True
@@ -1080,12 +971,8 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
             self.status_var.set("Bot running. Hotkeys are live.")
 
     def _on_bot_toggle_hotkey_pressed(self, _payload):
-        """The configured Start/Stop Hotkey was physically pressed (dispatched
-        here via _CAPTURE_SENTINEL_HANDLERS/_poll_status_queue, from whichever
-        thread the keyboard/mouse/controller library called back on). Just
-        calls _toggle_bot -- this hotkey is wired independently of
-        HotkeyManager._enabled (see set_bot_toggle_hotkey), so it keeps
-        firing even while the bot is stopped, which is the entire point."""
+        """Start/Stop Hotkey pressed (relayed via the status queue). It is wired
+        outside HotkeyManager._enabled, so it still fires while the bot is stopped."""
         self._toggle_bot()
 
     # ---- Start/Stop Hotkey: configuring which key/button it is (Settings) ---
@@ -1121,10 +1008,8 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         self._refresh_bot_toggle_settings_label()
 
     def _app_hotkey_conflict_refused(self, key: str, what: str, others: dict) -> bool:
-        """Checks a newly captured app-wide hotkey (`what`) against the panic
-        key (refused -- True), every other app-wide hotkey in `others`
-        (label -> key) and live rotation trigger hotkeys (warned, like
-        _on_advanced_settings_changed does)."""
+        """Returns True (refused) if `key` is the panic key. Clashes with
+        `others` (label -> key) or rotation hotkeys only warn."""
         parent = self.settings_window if self.settings_window is not None and \
             self.settings_window.winfo_exists() else None
         if key and key == self.hotkey_manager.panic_key:
@@ -1162,24 +1047,16 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         self._refresh_bot_toggle_settings_label()
 
     def _on_test_run_clicked(self):
-        """Fires the currently-open rotation directly through the same
-        RotationManager.trigger() every real hotkey press goes through --
-        without needing a hotkey bound first, and regardless of Active
-        Folder scope or this rotation's own Enabled checkbox (a deliberate
-        bypass -- this is a test, not a real trigger). Autosaves first so
-        what's on screen right now is what actually runs; if that fails
-        (e.g. a currently-invalid field), the usual inline
-        rotation_form_error_label is already showing why, so this just
-        stops rather than firing something stale or nonexistent."""
+        """Runs the open rotation as if its hotkey were pressed, ignoring Active
+        Folder scope and Enabled. Autosaves first; if that fails the form's
+        inline error already says why."""
         if not self._autosave():
             return
         self._ensure_activity_window()
-        self.activity_window.deiconify()
-        self.activity_window.lift()
+        self.activity_window.show()
         self.rotation_manager.trigger(self.editing_original_name)
-        # A button click has no physical key-up to report, so release the
-        # "hold" straight away -- otherwise a "once" rotation would treat this
-        # as a trigger held forever and keep repeating (see end_hold()).
+        # No key-up follows a click; without this a "once" rotation would see a
+        # held trigger and keep repeating.
         self.rotation_manager.trigger_released(self.editing_original_name)
 
     # ---- status queue / thread bridge ----------------------------------------
@@ -1194,32 +1071,56 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
 
     def _ensure_activity_window(self):
         if self.activity_window is None or not self.activity_window.winfo_exists():
-            self.activity_window = ActivityWindow(self)
+            self.activity_window = ActivityWindow(
+                self, saved_geometry=self.overlay_geometry, opacity=self.overlay_opacity_var.get(),
+                click_through=self.overlay_click_through_var.get(),
+                on_geometry_changed=self._on_activity_overlay_geometry_changed)
+
+    def _on_activity_overlay_geometry_changed(self, geometry_text: str):
+        self.overlay_geometry = geometry_text
+        self._persist_app_state_quietly()
+
+    def _persist_app_state_quietly(self):
+        try:
+            self._persist_app_state()
+        except OSError as e:
+            log.warning(f"could not save app settings: {e}")
+
+    def _on_overlay_opacity_changed(self, _value=None):
+        if self.activity_window is not None and self.activity_window.winfo_exists():
+            self.activity_window.set_opacity(self.overlay_opacity_var.get())
+        # Saved when the slider is released, not on every tick of a drag.
+
+    def _on_overlay_click_through_changed(self):
+        if self.activity_window is not None and self.activity_window.winfo_exists():
+            self.activity_window.set_click_through(self.overlay_click_through_var.get())
+        self._persist_app_state_quietly()
+
+    def _on_hide_activity_window_clicked(self):
+        if self.activity_window is not None and self.activity_window.winfo_exists():
+            self.activity_window.withdraw()
+
+    def _on_reset_activity_overlay_clicked(self):
+        self._ensure_activity_window()
+        self.activity_window.place_default()
+        self.activity_window.show()
 
     def _ensure_settings_window(self):
         if self.settings_window is None or not self.settings_window.winfo_exists():
             self.settings_window = SettingsWindow(self)
 
     def _on_show_settings_clicked(self):
-        # Recreated if closed, or just raised if merely hidden behind another
-        # window -- same convention as _on_show_activity_window_clicked below.
+        # Recreated if closed, else raised.
         self._ensure_settings_window()
         self.settings_window.deiconify()
         self.settings_window.lift()
         self.settings_window.focus_force()
 
     def _on_show_activity_window_clicked(self):
-        # The window otherwise only (re)appears on a rotation's next
-        # STATUS_RUNNING transition -- for a Loop rotation with no
-        # pause/reset/focus-loss in between, that may never happen again for
-        # the rest of its run, so closing it had no way back short of
-        # stopping and restarting the rotation. This recreates it (fresh) if
-        # it was closed, or just raises it if it's merely hidden behind
-        # another window.
+        # Otherwise the overlay only reappears on the next STATUS_RUNNING, which
+        # a running Loop rotation may never hit again.
         self._ensure_activity_window()
-        self.activity_window.deiconify()
-        self.activity_window.lift()
-        self.activity_window.focus_force()
+        self.activity_window.show()
 
     def _ensure_hotkey_map_window(self):
         if self.hotkey_map_window is None or not self.hotkey_map_window.winfo_exists():
@@ -1228,9 +1129,7 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
             self.hotkey_map_window.refresh()
 
     def _on_show_hotkey_map_clicked(self):
-        # Recreated if closed, or refreshed-and-raised if merely hidden behind
-        # another window -- refreshed either way, since it's a snapshot (see
-        # HotkeyMapWindow), not a live view like the Activity window.
+        # Always refreshed: the map is a snapshot, not a live view.
         self._ensure_hotkey_map_window()
         self.hotkey_map_window.deiconify()
         self.hotkey_map_window.lift()
@@ -1247,42 +1146,34 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         except OSError as e:
             messagebox.showerror("Could not open logs folder", str(e))
 
-    # The "__*_capture__" sentinels are pushed by HotkeysMixin's/StepEditorMixin's
-    # _capture_*_worker methods (poe2bot/gui/hotkeys_ui.py, poe2bot/gui/
-    # step_editor.py) from a background thread -- _poll_status_queue below is
-    # where that hop back to the Tk thread actually gets consumed and dispatched
-    # to the matching _on_*_captured method name (looked up via getattr, not
-    # called directly, since this dict is built before those bound methods --
-    # defined on mixins applied to this very class -- exist as plain values).
+    # Status-queue sentinels pushed from worker threads -> Tk-thread handler.
+    # Method names, resolved with getattr at dispatch time.
     _CAPTURE_SENTINEL_HANDLERS = {
         "__capture__": "_on_hotkey_captured",
         "__cancel_capture__": "_on_cancel_key_captured",
         "__reset_capture__": "_on_reset_key_captured",
         "__pause_capture__": "_on_pause_key_captured",
         "__step_mouse_capture__": "_on_step_mouse_captured",
-        # CalibrationMixin (poe2bot/gui/calibration.py) -- the Screen Grab Hotkey.
+        # Screen Grab Hotkey (CalibrationMixin).
         "__screen_grab_fired__": "_on_screen_grab_hotkey_pressed",
         "__screen_grab_bind_captured__": "_on_screen_grab_hotkey_bind_captured",
-        # Start/Stop Hotkey -- see "global start/stop" section below.
+        # Start/Stop Hotkey -- see "global start/stop" above.
         "__bot_toggle_fired__": "_on_bot_toggle_hotkey_pressed",
         "__bot_toggle_bind_captured__": "_on_bot_toggle_hotkey_bind_captured",
-        # UpdaterMixin (poe2bot/gui/updater_ui.py) -- Linux/Steam Deck only.
+        # UpdaterMixin.
         "__update_check_failed__": "_on_update_check_failed",
         "__update_check_done__": "_on_update_check_done",
         "__update_install_progress__": "_on_update_install_progress",
         "__update_install_failed__": "_on_update_install_failed",
         "__update_install_done__": "_on_update_install_done",
-        # ControllerDriverMixin (poe2bot/gui/controller_driver_ui.py) -- Windows only.
+        # ControllerDriverMixin (Windows only).
         "__vigembus_install_failed__": "_on_vigembus_install_failed",
         "__vigembus_install_done__": "_on_vigembus_install_done",
     }
 
     def _poll_status_queue(self):
-        # Every item is dispatched in its own try, and the reschedule is in a
-        # finally: one handler raising (e.g. a capture result arriving after the
-        # Settings window it updates was closed) must never kill this loop --
-        # it's the only path for rotation status, Activity, every Bind capture,
-        # the Start/Stop and Screen Grab hotkeys, and updater results.
+        # Per-item try plus a finally reschedule: one failing handler must never
+        # kill this loop, the only worker-to-Tk path in the app.
         try:
             while True:
                 try:
@@ -1293,10 +1184,8 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
                     self._dispatch_status_item(name, payload)
                 except Exception:
                     log.exception(f"status queue handler for {name!r} failed")
-            # Drained only after status_queue is fully drained above, so a
-            # rotation's pane (created on its STATUS_RUNNING status message) always
-            # exists by the time its own activity messages -- necessarily enqueued
-            # after that status change -- are processed.
+            # After status_queue, so a rotation's pane (made on STATUS_RUNNING)
+            # exists before its activity messages arrive.
             while True:
                 try:
                     name, message, ts = self.activity_queue.get_nowait()
@@ -1337,7 +1226,6 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         self.rotation_manager.join_all()  # let any mid-hold runner release its key before exit
         keyboard.unhook_all()
         controller.release_all()
-        # An update downloaded this session whose "Restart now?"
-        # was declined gets swapped in once this process has exited.
+        # Swaps in an update whose "Restart now?" was declined, after exit.
         updater.apply_staged_update_on_exit()
         self.destroy()

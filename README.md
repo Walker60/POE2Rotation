@@ -439,7 +439,7 @@ rotations in different folders independently choosing the same key) and **Open L
 Folder** (the rotating `poe2bot.log`/`poe2bot.log.1`/etc. files, for reviewing a past
 session after closing the app).
 
-## Skill Conditions (optional, per step)
+## Conditions (optional, per step)
 
 Everything that gates whether a step fires, or changes how it fires, is a
 **Condition** — a step can have any number of them. Each one is an
@@ -467,28 +467,39 @@ A condition can additionally be **Negate**d, which inverts whichever match it
 uses (e.g. a "Fire" condition with Negate fires only while its image/pixel is
 *absent*) — this applies uniformly regardless of Action.
 
-Three ways to calibrate what a condition actually matches against:
+Conditions are added from the **Add ▾** menu at the top of the Conditions
+section (hover **What are these?** there for a one-line summary of each
+kind). Three ways to calibrate what a condition actually matches against:
 
-- **Add Image Condition...** — the window hides, drag a small rectangle
+- **Image Condition...** — the window hides, drag a small rectangle
   tightly around an icon on screen, then confirm the capture. Best when the
   icon's whole appearance (shape, highlight, etc.) changes between its two
   states.
-- **Add Pixel Condition...** — the window hides, click exactly on a single
+- **Pixel Condition...** — the window hides, click exactly on a single
   pixel that's a distinct, reliable color in one state (e.g. a bright border
   pixel on an icon), then confirm the sampled color. Cheaper than an image
   match and handy when a whole-icon capture isn't needed.
-- **Add Timer Condition...** — no screen capture at all, just a number of
+- **Timer Condition...** — no screen capture at all, just a number of
   seconds since this step's own last actual fire. Useful for a plain cooldown
   gate that has no reliable on-screen indicator to check instead.
 
-With no condition selected (or a step's own row selected instead), all three
-add a brand new condition. **With an existing condition selected, these same
-three buttons instead recalibrate *that* condition's match** — exactly like
-double-clicking it — rather than adding another one; clicking a different one
-of the three (e.g. Add Image Condition on a currently pixel-based condition)
-converts it to that type. Either way, Name/Action/Negate/Wait/Hold/Delay
-carry over unchanged, since recalibrating (by button or double-click) only
-ever changes *what's being matched*, never what happens when it matches.
+These **always add a new condition** to the selected step (with
+one of its conditions selected, the new one goes on that same step; with a
+Condition Group or one of its conditions selected, into that group).
+To **change an existing condition**, select it and use the buttons on the
+**Match** line of the detail editor below: **Recapture Image...** /
+**Recapture Pixel...** (picking the other type converts it), **Edit
+Timer...** for a timer condition, and **Set Search Area...** / **Use Exact
+Spot** for an image condition. Double-clicking the condition's row recaptures
+it too. Name/Action/Negate/Wait/Hold/Delay carry over unchanged, since
+recapturing only ever changes *what's being matched*, never what happens when
+it matches.
+
+**Condition Group (All / Any)** (also under Add ▾) combines several of a
+step's own conditions with one rule — **All** must match, or **Any** one —
+and one shared Action/Wait/Hold/Delay; the conditions inside it keep their
+own match and Negate, but their own Action is ignored. Select the group and
+use Add ▾ to add conditions into it, or drag existing conditions onto its row.
 
 A newly added condition defaults to **Execute Step** with no wait — exactly
 an always-instant gate. Select it (it's auto-selected right after adding) to
@@ -526,8 +537,13 @@ happens (and what doesn't need recalibrating) when the game window's own size
 changes.
 
 **Image matching can optionally search a larger area instead.** After
-confirming the tight icon capture, check "Search a larger area" and click-drag
-a second, larger rectangle — the check then searches anywhere within that
+confirming the tight icon capture, pick "Draw a new search area" and
+click-drag a second, larger rectangle — or later, select the condition and
+click **Set Search Area...** to draw (or redraw) just the area without
+touching the captured icon; **Use Exact Spot** goes back to exact mode. When
+you recapture the icon of a condition that already searches an area, the
+confirmation offers **Keep the current search area**, so the two can be
+updated independently. The check then searches anywhere within that
 rectangle for the icon (via OpenCV template matching) rather than comparing
 only the one exact spot. Use this for an icon that can visibly shift position
 slightly (e.g. a UI panel that reflows when other buffs appear/disappear)
@@ -608,6 +624,14 @@ calibrations don't need any of this — their values are just numbers stored
 directly in the rotation's JSON, so they're already portable with no matching
 file to copy.
 
+While capturing, a **magnifier** follows the cursor, showing the pixels
+under it enlarged with the exact pixel outlined, plus its coordinates — and,
+while dragging a rectangle, its size. The **arrow keys** move the cursor by
+one pixel (**Shift** + arrow: ten), including mid-drag, so edges can land
+exactly where you want. **Escape** cancels; on Windows it's kept from
+reaching the game while the capture is open, so cancelling doesn't also open
+the game's menu.
+
 Calibration spans every connected monitor, not just the primary one -- the
 capture overlay covers the full virtual desktop, so an icon on a secondary
 display (including one positioned above/left of the primary) can be captured
@@ -618,109 +642,104 @@ an expand/collapse arrow — a step with any conditions starts expanded so
 you'll always see one right after adding it, though a manual collapse doesn't
 persist across further edits to the step list.
 
-- **Double-click** an existing condition to recalibrate its match (region or
-  pixel, matching whichever type it already is) — its Confidence field starts
+- **Double-click** an existing condition (or use **Recapture Image/Pixel...**
+  under Match) to recalibrate its match (region or pixel, matching whichever
+  type it already is) — its Confidence field starts
   pre-filled with its current value, and its Name/Action/Negate/Wait/Hold/
   Delay are all carried over unchanged; recalibrating only ever changes
   *what's being matched*, never what happens when it matches.
 - Select a condition and click **Remove Selected** to delete just that
   condition, leaving the step and its other conditions untouched.
-- Select a condition, type into the **Name** field, and click **Update
-  Selected Condition** to give it a label (e.g. "Bleeding") — it's shown in
-  the list instead of the auto-generated "Pixel RGB(...)"/"Image WxH"
-  description, purely cosmetic, and survives recalibration.
+- Select a condition and type into the **Name** field to give it a label
+  (e.g. "Bleeding") — it's shown in the list instead of the auto-generated
+  "Pixel RGB(...)"/"Image WxH" description, purely cosmetic, and survives
+  recalibration. **Confidence** (on the Match line) is how close a match
+  must be, from 0 to 1; higher is stricter.
 - Select a condition and click **Move Up**/**Move Down** (in Skill Steps), or
   just drag it, to reorder it within its own step. Reordering "Execute
   Step"/"Skip Step" conditions is cosmetic only (they're still combined the
   same way regardless of order); with more than one "Override Hold Time"
   condition on the same step, the first one (in list order) that currently
   matches is the one whose override applies.
-- Select a condition and click **Test Match** to check, right now, whether it
-  currently matches — a small popup shows the saved template (image conditions)
-  or a saved-vs-live color swatch pair (pixel conditions) next to a MATCH/NO MATCH
-  verdict (already reflecting Negate, if it's on). Useful for confirming a
-  calibration is still good without running the whole rotation — e.g. after the
-  game window moves/resizes or the UI scale changes, which is exactly when a
-  match can silently start failing (see the exact/area-mode notes above). Not
-  meaningful for a Timer condition (there's no "since this step's last fire" to
-  measure without a rotation actually running) — Test Match tells you so instead
-  of guessing.
+- Select a condition and click **Test Match** to check, right now, how well
+  it matches. It shows the **score** against the Confidence it needs (on the
+  same 0–1 scale, with a bar marking the threshold), the saved icon next to
+  what's on screen now — or, for a search area, the whole area with the best
+  match outlined — and the MATCH/NO MATCH verdict (already reflecting Negate,
+  if it's on). **Test Again** re-measures. With the icon showing in the state
+  you want to match, **Set Confidence to X** sets Confidence just below the
+  measured score, which takes the guesswork out of tuning it, especially
+  after switching to a search area. Useful after the game window moves or
+  resizes, or the UI scale changes, which is exactly when a match can
+  silently start failing. Not meaningful for a Timer condition (there's no
+  "since this step's last fire" to measure without a rotation running).
 
 Copying a step (Copy/Paste, or copying a whole rotation) carries its
 conditions along with it. Conditions with an image-match template participate
 in the same template-file portability/cleanup rules described above.
 
-## Rotation Conditions (optional, rotation-level)
+## Section Gates (optional, rotation-level)
 
-A **Rotation Condition** is the rotation-level counterpart to a step's own
-Conditions above (called a "Condition Group" internally, in the code and
-saved rotation files — the UI calls it a Rotation Condition specifically to
-avoid confusion with a step's own Skill Condition Group, described above):
-instead of gating one step, it gates a whole block of steps nested under it
+A **Section Gate** is the rotation-level counterpart to a step's own
+Conditions above (called a "ConditionGroup" internally, in the code and
+saved rotation files; older versions of the app called it a "Rotation
+Condition"): instead of gating one step, it gates a whole block of steps nested under it
 at once. Handy for a burst combo that should only run in its entirety while
 some buff/debuff is up, without adding the same condition to every step in
 that combo individually.
 
-A Rotation Condition holds exactly one condition (an image or pixel match —
+A Section Gate holds exactly one condition (an image or pixel match —
 never a Timer condition, and never an AND'd list the way a step's Conditions
 can be) and an **Action**:
 
-- **Execute Group** — every step nested in it only runs while the condition
+- **Run Section** — every step nested in it only runs while the condition
   matches; while it doesn't, the whole thing is skipped this pass (no fire,
   no delay, for any step nested in it) and the rotation moves on to
   whatever comes after it.
-- **Skip Group** — a veto: while the condition matches, the whole thing is
-  skipped this pass, regardless of Execute Group. Handy for "don't run this
+- **Skip Section** — a veto: while the condition matches, the whole thing is
+  skipped this pass, regardless of Run Section. Handy for "don't run this
   combo while stunned/silenced."
 
 There's no Override Hold Time option and no Wait-up-to-ms polling at this
 level (both stay per-step, on a step's own Conditions) — its condition is
-always a single, instant check. A Rotation Condition can itself hold another
+always a single, instant check. A Section Gate can itself hold another
 one nested inside it (up to 5 levels deep) — each level's own gate must
 pass for anything inside it to run, so one nested inside another
 effectively ANDs its own condition with every ancestor's condition above
 it, without re-entering the same check on every inner step.
 
-**Add Rotation Condition (Image)...**/**Add Rotation Condition (Pixel)...**
-(in the **Conditions** section, alongside Skill Conditions and Skill
-Condition Groups), with none selected, calibrate a new condition exactly
-like adding a step's own Image/Pixel Condition does and add a new, empty
-Rotation Condition to the end of the step list — select it afterward to set
-its Name/Action/Negate right there in the same section's shared detail
-editor, which saves as you type, no separate apply step. **With an existing
-one's own row already selected, these same two buttons instead recalibrate
-its match** — converting it to Image or Pixel as needed — rather than
-adding another one; Name/Action/Negate carry over unchanged. The Conditions
-section's detail editor stays visible no matter what's selected — its
-fields just blank out (and swap to whichever of Skill Condition/Skill
-Condition Group/Rotation Condition's own fields are relevant) until
-something is actually selected. Double-clicking its row also recalibrates
-it, the same as double-clicking a step's condition, always keeping its
-current match type. **Test Match** (next to the Add buttons) checks a
-selected Rotation Condition the same way it does for a step's own condition
-— see Skill Conditions above.
+**Add ▾ > Section Gate (Image)...** / **Section Gate (Pixel)...** (in the
+**Conditions** section) captures a match exactly like adding a step's own
+Image/Pixel Condition and adds a new, empty Section Gate to the end of the
+step list. Select it to set its Name/Action/Negate/Confidence in the
+section's detail editor, which saves as you type. Adding always adds a new
+one; to recapture an existing one's match, select it and use **Recapture
+Image/Pixel...** or **Set Search Area...** on the detail editor's Match line
+(or double-click its row) — Name/Action/Negate carry over unchanged. **Test
+Match** checks a selected Section Gate the same way it does a step's own
+condition — see Conditions above.
 
-Steps end up nested under a Rotation Condition two ways: select it (or one
+Steps end up nested under a Section Gate two ways: select it (or one
 of its own nested steps/conditions) and click **Add Step**/**Add Sleep**,
 which appends into it instead of the top level; or drag an existing step
 onto its row to move it in — dragging a nested step onto a plain step's row
 instead repositions it as a sibling of that step, wherever it lives, which
 is how a nested step gets pulled back out to the top level or into a
-different one. A Rotation Condition itself is nested inside another only by
+different one. A Section Gate itself is nested inside another only by
 dragging it onto the *middle* of that other one's own row — there's no "Add
-Nested Group" button; the Add Rotation Condition buttons always add a
+Nested Group" button; Add ▾ > Section Gate always adds a
 brand-new one at the top level, exactly as above. Dragging one onto
 that same row's top or bottom edge instead repositions it as a plain
-sibling of that one, which is how a nested Rotation Condition gets pulled
+sibling of that one, which is how a nested Section Gate gets pulled
 back out to a shallower level (including the top level) — handy since
 hovering its row otherwise always means nesting into it, even when it's the
 only row there is to drop next to. Move Up/Move Down and a plain drag
-reorder a nested step within its own Rotation Condition, or a Rotation
+reorder a nested step within its own Section Gate, or a Rotation
 Condition itself among whichever list it currently lives in (the top
 level, or another one's own nested entries), the same way Move Up/Move
 Down and dragging already work for a plain step. Removing a non-empty one
 (Remove Selected) asks for confirmation first, since it deletes everything
-nested inside it — steps and any further-nested Rotation Conditions, at
+nested inside it — steps and any further-nested Section Gates, at
 any depth — along with it.
 
 ## Repeat and Combine Hold (optional, per step)
@@ -753,9 +772,9 @@ list on the left) and drag-and-drop, on top of the buttons described above:
 
 - **Drag** one or more selected rows to reorder them — drag a step (or
   several multi-selected steps sharing the same current group, or lack of
-  one) onto a Rotation Condition's row to move it into that group, or onto a
+  one) onto a Section Gate's row to move it into that group, or onto a
   plain step's row to reposition it as a sibling of that step (wherever it
-  lives — the top level, or any group); drag a Rotation Condition (or several
+  lives — the top level, or any group); drag a Section Gate (or several
   sharing the same current parent) onto the *middle* of another group's row
   to nest it inside that group instead, or onto that same row's top/bottom
   edge to reposition it as a plain sibling of that group instead — this
@@ -781,6 +800,11 @@ list on the left) and drag-and-drop, on top of the buttons described above:
   reference, same as everywhere else in this app). Duplicating
   a step within the same rotation is now Copy then Paste rather than one
   click on a single "Copy Selected" button.
+- **Copy Conditions** (in the Conditions section) copies only the condition
+  rows you've selected (Ctrl/Shift-click to select several; selecting a Skill
+  Condition Group's row copies the whole group). With only step rows
+  selected, it copies all of those steps' conditions. **Paste Conditions**
+  adds a copy of them to every selected step.
 - **Remove Selected** deletes every currently-selected step and/or condition
   at once, not just the first one.
 - Keyboard shortcuts, active whenever the step list has focus: **Ctrl+C**
@@ -866,7 +890,7 @@ menu item is disabled whenever there's nothing to restore.
    temporarily pulling a step out of a rotation without deleting it and
    losing its calibrated conditions. The button is only enabled while
    exactly one step (or one of its conditions) is selected — nothing to
-   toggle with a Rotation Condition's own row selected, or with nothing/several
+   toggle with a Section Gate's own row selected, or with nothing/several
    things selected.
 
    The **Enabled** checkbox (next to Mode) is the same idea one level up: unchecking
@@ -881,17 +905,47 @@ menu item is disabled whenever there's nothing to restore.
    regardless of Active Folder scope or the Enabled checkbox above. It autosaves
    first, so what's on screen right now is exactly what runs; if the form doesn't
    currently save cleanly, the usual inline error explains why instead of firing
-   something stale. Opens the Activity window automatically so you can watch it go.
+   something stale. Opens the Activity overlay automatically so you can watch it go.
 
-   **Add Step** with an empty Key field is different from a sleep step: it
-   creates a step with no keybind *assigned yet*, shown as "(no key)" in the
-   list (Name defaults to "Skill" so it's easy to find and rename). A step
-   with no keybind assigned is skipped entirely when the rotation runs — no
-   key pressed, no Delay waited out, straight to the next step — rather than
-   pausing like a sleep step does. Type a key into it whenever you're ready
-   and it behaves like any other step from then on. This only applies to
-   **Add Step**; **Add Sleep** always creates a real, deliberate pause
-   regardless of what's in the Key field.
+   The **Activity** overlay floats, semi-transparent and always on top, over the
+   game, so you can watch what each running rotation is doing without
+   alt-tabbing. Drag its header to move it, drag the bottom-right corner to resize
+   it, and click its ✕ to hide it (**Settings > Show Activity Window** brings it
+   back). On Windows, clicking it never takes focus from the game, and it isn't
+   listed in Alt-Tab. The game has to run in borderless or windowed mode for any
+   overlay to show over it. The overlay hides itself during screen captures.
+   It reopens where you last left it (if that's still on a connected monitor).
+   **Settings > Windows** also has **Hide**, **Reset Position**, an opacity
+   slider, and (Windows only) **Clicks pass through the overlay** — with that
+   on, clicks go to the game underneath, so the overlay can't be dragged or
+   closed by clicking; use the Settings buttons, or turn it off to move it.
+
+   **Add Step** and **Add Sleep** create the step right away, with default
+   values, just after the selected step (or at the end), and select it. The
+   **Selected Step** fields below the list always edit whichever step is
+   selected, and save as you type; with no step selected they're replaced by a
+   prompt. A new step starts with no keybind *assigned yet*, shown as
+   "(no key)" in the list (Name defaults to "Skill" so it's easy to find and
+   rename). A step with no keybind assigned is skipped entirely when the
+   rotation runs — no key pressed, no Delay waited out, straight to the next
+   step — rather than pausing like a sleep step does. Type a key into it
+   whenever you're ready and it behaves like any other step from then on.
+   **Add Sleep** creates a real, deliberate pause (500 ms by default).
+
+   Select **several steps** (Ctrl/Shift-click) to edit them together: the form
+   shows the values they share and leaves a field blank where they differ.
+   Changing a field (Delay, Jitter, Hold, Hold Jitter, Repeat, Combine Hold)
+   sets it on every selected step; fields you don't touch keep each step's own
+   value. Name and Key are per-step, so they're disabled while several are
+   selected.
+
+   **Undo** (Ctrl+Z, or **Edit > Undo**) and **Redo** (Ctrl+Y or
+   Ctrl+Shift+Z) step back and forward through changes to the open rotation's
+   step list — adding, removing, moving or editing steps, conditions, groups
+   and section gates. A burst of typing in one field undoes as one change.
+   History is kept for the rotation that's open and starts fresh when you
+   open another one; rotation-level settings (name, folder, mode, hotkeys)
+   aren't included.
 
    There's no Save button anywhere in this app — every edit (a field, adding/
    removing/reordering a step, a condition, a hotkey binding, renaming the

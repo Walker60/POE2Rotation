@@ -1,37 +1,12 @@
-"""Reads a REAL, physically-connected gamepad, for use as a hotkey trigger
-source (alongside keyboard/mouse in poe2bot/hotkeys.py) -- e.g. binding a
-rotation's trigger/cancel/reset/pause key to a controller press via
-HotkeyManager.capture_next_key(). The step editor's own Key field instead
-uses poe2bot/gui/controller_map_window.py's click-to-choose picker, which
-needs no real hardware at all -- see its docstring for why.
+"""Reads a real gamepad, as a hotkey source for hotkeys.py and as the state
+source for controller.py's passthrough mode (snapshot()).
 
-Two platform backends, selected once at import time via _IS_WINDOWS:
+Backends: XInput via ctypes on Windows; evdev on Linux (Steam Deck), which
+is event-driven since evdev has no "current state" call. Button and axis
+mappings vary by device; see README's Steam Deck section.
 
-- Windows: the Windows XInput API, via raw ctypes -- matches
-  poe2bot/focus.py's convention of calling Win32 APIs directly for
-  something ctypes already covers well, rather than pulling in pygame/
-  inputs/PYXInput for a single DLL export.
-- Linux (Steam Deck, see README's Steam Deck section): `evdev`, reading
-  /dev/input/event* nodes directly -- the closest Linux analogue of
-  polling an XInput slot, but event-driven (blocking reads) rather than
-  poll-a-snapshot-struct, since evdev has no XInput-style "give me the
-  whole current state" call. UNVERIFIED against real Deck hardware -- see
-  README's Steam Deck section for what to check first, especially the
-  BTN_SOUTH/EAST/NORTH/WEST -> a/b/y/x mapping and each axis's actual
-  min/max range, both of which vary by controller/driver.
-
-This is the READING half; poe2bot/controller.py (a separate module, separate
-lifecycle) is the WRITING half -- emulating a virtual controller via
-vgamepad (ViGEmBus on Windows, uinput/evdev on Linux). The two are never
-assumed to be the same device/slot on purpose -- see poe2bot/config.py's
-CONTROLLER_INDEX.
-
-snapshot() below exists specifically for controller.py's passthrough mode
-(see its own module docstring): a point-in-time read of EVERY button, both
-trigger depths, and both analog sticks at once -- richer than
-on_button_down/up's discrete press/release transitions, which were only
-ever designed for hotkey triggering, not for continuously mirroring a
-real controller's full state onto a virtual one.
+controller.py is the writing half (the virtual pad). The reader must never
+read that pad back; see register_virtual_devnode/register_virtual_xinput_slot.
 """
 import os
 import select
@@ -47,14 +22,11 @@ log = get_logger()
 
 _IS_WINDOWS = sys.platform == "win32"
 
-TRIGGER_THRESHOLD = 30  # of 0-255 -- matches the output side's binary (full-on/full-off) treatment
+TRIGGER_THRESHOLD = 30  # of 0-255
 
-# The virtual pad poe2bot itself creates for output (poe2bot/controller.py) must
-# never be read back as the "real" controller: passthrough would mirror the bot's
-# own presses straight back into itself (latching them on), and those presses
-# would also fire any controller-bound hotkey. On a Steam Deck where Steam Input
-# hides the built-in controls, or once a real pad is unplugged, the virtual pad
-# can otherwise be the only -- or the Nth -- gamepad the reader sees.
+# Our own virtual pad must never be read as the real controller: passthrough
+# would latch the bot's presses on, and they'd fire controller hotkeys. It can
+# be the only gamepad visible (e.g. Steam Input hiding the Deck's controls).
 _virtual_devnodes = set()      # Linux: realpath'd /dev/input/eventN of our own uinput pad(s)
 _virtual_xinput_slot = None    # Windows: the XInput user index ViGEm assigned our pad
 
@@ -69,12 +41,11 @@ def register_virtual_devnode(path: str):
 
 
 def register_virtual_xinput_slot(slot: int):
-    """Called by controller.py once it has identified which XInput slot its
-    ViGEm pad landed on (Windows)."""
+    """Called by controller.py once it knows its ViGEm pad's XInput slot (Windows)."""
     global _virtual_xinput_slot
     _virtual_xinput_slot = slot
     log.info(f"virtual controller is on XInput slot {slot}; it will not be read as an input device")
-POLL_INTERVAL_S = 0.015  # ~66Hz -- a cheap syscall, negligible CPU; plenty responsive for a hotkey trigger
+POLL_INTERVAL_S = 0.015  # ~66Hz
 
 if _IS_WINDOWS:
     import ctypes
@@ -97,10 +68,7 @@ if _IS_WINDOWS:
             ("Gamepad", _XINPUT_GAMEPAD),
         ]
 
-    # XInputGetState always returns a plain DWORD error code (0 == success), never
-    # a handle, so there's no sign-bit misread risk the way focus.py's HWND case
-    # has -- but restype/argtypes are still set explicitly, for the same reason
-    # focus.py sets them: never let ctypes guess a signature for a Win32 call.
+    # Never let ctypes guess a Win32 signature.
     _xinput_get_state = ctypes.windll.xinput1_4.XInputGetState
     _xinput_get_state.restype = wintypes.DWORD
     _xinput_get_state.argtypes = [wintypes.DWORD, ctypes.POINTER(_XINPUT_STATE)]
@@ -119,11 +87,7 @@ if _IS_WINDOWS:
     }
     _ALL_BUTTON_NAMES = frozenset(_BUTTON_BITS)
 else:
-    # Soft/lazy, mirroring poe2bot/focus.py's python-xlib handling: evdev is a
-    # Linux-only extra (see requirements.txt), never importable on Windows,
-    # and this module must still import cleanly even if it's missing on
-    # Linux too -- get_controller_reader() degrades to "no controller found"
-    # (via a one-time warning) rather than crashing the app at startup.
+    # evdev is optional: without it the reader warns once and sees no controller.
     try:
         import evdev
         from evdev import ecodes
@@ -135,26 +99,17 @@ else:
         _evdev_import_error = None
 
     _RESCAN_INTERVAL_S = 1.0  # how often to retry finding a device when none is connected
-    _EVDEV_SELECT_TIMEOUT_S = 0.25  # upper bound on how long set_index() takes to be noticed
-                                     # while the current device sits idle -- see _poll_loop_evdev
+    _EVDEV_SELECT_TIMEOUT_S = 0.25  # max delay before an idle loop notices set_index()
 
-    # evdev's BTN_SOUTH/EAST/NORTH/WEST naming is by PHYSICAL POSITION on an
-    # Xbox-style pad, not by letter -- SOUTH (bottom) = A, EAST (right) = B.
-    # NORTH/WEST (top/left) are the ones actually worth double-checking per
-    # device: confirmed on a real Steam Deck that its (Steam Input-synthesized)
-    # pad reports NORTH for the physical X button and WEST for the physical Y
-    # button -- the opposite of the naive "NORTH=top=Y, WEST=left=X" guess an
-    # earlier version of this mapping made, which showed up as X/Y swapped in
-    # both hotkey capture and passthrough.
+    # SOUTH = A, EAST = B. Despite the names, the Steam Deck reports NORTH for
+    # X and WEST for Y (verified on hardware).
     _KEY_CODE_TO_BUTTON = {
         ecodes.BTN_SOUTH: "a", ecodes.BTN_EAST: "b",
         ecodes.BTN_NORTH: "x", ecodes.BTN_WEST: "y",
         ecodes.BTN_TL: "lb", ecodes.BTN_TR: "rb",
         ecodes.BTN_SELECT: "back", ecodes.BTN_START: "start",
         ecodes.BTN_THUMBL: "ls", ecodes.BTN_THUMBR: "rs",
-        # Present on some controllers/drivers as discrete buttons; others only
-        # ever report the d-pad via the ABS_HAT0X/Y axes below -- both are
-        # handled, whichever a given device actually sends.
+        # Some devices report the d-pad as buttons, others via ABS_HAT0X/Y.
         ecodes.BTN_DPAD_UP: "dpad_up", ecodes.BTN_DPAD_DOWN: "dpad_down",
         ecodes.BTN_DPAD_LEFT: "dpad_left", ecodes.BTN_DPAD_RIGHT: "dpad_right",
     } if evdev is not None else {}
@@ -166,10 +121,7 @@ else:
 
     _TRIGGER_AXES = {ecodes.ABS_Z: "lt", ecodes.ABS_RZ: "rt"} if evdev is not None else {}
 
-    # (side, axis) -- side is "left"/"right", axis is "x"/"y". Only used by
-    # snapshot()'s passthrough support (see module docstring); the
-    # discrete on_button_down/up hotkey path never cared about analog
-    # stick position at all.
+    # code -> (side, axis); only used by snapshot().
     _STICK_AXES = {
         ecodes.ABS_X: ("left", "x"), ecodes.ABS_Y: ("left", "y"),
         ecodes.ABS_RX: ("right", "x"), ecodes.ABS_RY: ("right", "y"),
@@ -177,10 +129,7 @@ else:
 
     _ALL_BUTTON_NAMES = frozenset(_KEY_CODE_TO_BUTTON.values())
 
-    # A device only needs to report ONE of these to be treated as
-    # "gamepad-like" by _candidate_gamepad_paths -- BTN_SOUTH alone (the
-    # original, narrower check) would miss a real controller/virtual pad
-    # that happens to report a different subset of these.
+    # Reporting any one of these makes a device "gamepad-like".
     _GAMEPAD_INDICATOR_CODES = {
         ecodes.BTN_SOUTH, ecodes.BTN_EAST, ecodes.BTN_NORTH, ecodes.BTN_WEST,
         ecodes.BTN_GAMEPAD, ecodes.BTN_THUMBL, ecodes.BTN_THUMBR, ecodes.BTN_TRIGGER,
@@ -188,40 +137,30 @@ else:
 
 
 class ControllerSnapshot:
-    """A point-in-time read of a controller's ENTIRE state -- see
-    ControllerReader.snapshot(). Neutral (every button False, both
-    triggers 0, both sticks centered) if nothing is connected."""
+    """A controller's full state at one moment; neutral if disconnected."""
     __slots__ = ("buttons", "lt", "rt", "left_stick", "right_stick")
 
     def __init__(self, buttons, lt=0, rt=0, left_stick=(0.0, 0.0), right_stick=(0.0, 0.0)):
-        self.buttons = buttons          # dict[str, bool], one entry per _ALL_BUTTON_NAMES
-        self.lt = lt                    # 0-255 (analog depth, not just the on/off TRIGGER_THRESHOLD test)
+        self.buttons = buttons          # dict[str, bool]
+        self.lt = lt                    # 0-255 analog depth
         self.rt = rt                    # 0-255
-        self.left_stick = left_stick    # (x, y), each -1.0..1.0 -- positive y = pushed up
-        self.right_stick = right_stick  # (x, y), each -1.0..1.0 -- positive y = pushed up
+        self.left_stick = left_stick    # (x, y), each -1.0..1.0, positive y = up
+        self.right_stick = right_stick  # (x, y), each -1.0..1.0, positive y = up
 
 
 class ControllerReader:
-    """Watches one gamepad (an XInput slot on Windows, an evdev device on
-    Linux) on its own daemon thread, dispatching a callback once per
-    button-down *transition*, never once per poll/event -- so a held button
-    behaves like keyboard.KEY_DOWN, firing once per physical press rather
-    than repeatedly while held. on_button_up mirrors this for the matching
-    release transition (keyboard.KEY_UP's analogue) -- e.g. so a rotation's
-    trigger binding can tell a held button apart from a released one."""
+    """Watches one gamepad (XInput slot or evdev device) on a daemon thread
+    and fires callbacks once per press/release transition, not per poll.
+    Callbacks run on that thread."""
 
     def __init__(self, index=None):
         self._index = config.CONTROLLER_INDEX if index is None else index
         self._lock = threading.Lock()
         self._down_subscribers = {}   # button_name -> list[callback]
-        self._up_subscribers = {}     # button_name -> list[callback], fired once per release transition
-        self._any_subscribers = []    # list[callback(button_name)] -- for capture flows
+        self._up_subscribers = {}     # button_name -> list[callback]
+        self._any_subscribers = []    # list[callback(button_name)], for capture flows
         self._warned_disconnected = WarnOnce()
-        # trigger_raw/stick_raw (0-255 / -1.0..1.0, see ControllerSnapshot) are new
-        # state snapshot() reads that on_button_down/up never needed -- populated
-        # on both platforms, only ever read/written under self._lock (unlike
-        # _prev_mask/_held/_hat_state below, which stay single-poll-thread-only
-        # and unlocked, exactly as they always have).
+        # Analog state for snapshot(); always accessed under self._lock.
         self._trigger_raw = {"lt": 0, "rt": 0}
         self._stick_raw = {"left": (0.0, 0.0), "right": (0.0, 0.0)}
         if _IS_WINDOWS:
@@ -232,20 +171,14 @@ class ControllerReader:
             self._hat_state = {}          # ABS_HAT* code -> last nonzero value seen
             self._axis_max = {}           # ABS_Z/ABS_RZ code -> this device's reported max
             self._stick_range = {}        # ABS_X/Y/RX/RY code -> (min, max) this device reports
-            self._device_generation = 0   # bumped by set_index() to force a reopen mid-read_loop
-        # Starts polling immediately, for the lifetime of the process -- there's
-        # exactly one ControllerReader (see get_controller_reader() below) and
-        # nothing ever needs to stop it early, so it has no corresponding stop()/
-        # join(); daemon=True is what lets the process exit without joining it.
+            self._device_generation = 0   # bumped to force the poll loop to reopen
+        # Runs for the process lifetime; there's no stop().
         self._thread = threading.Thread(target=self._poll_loop, daemon=True)
         self._thread.start()
 
     def set_index(self, new_index: int):
-        """Switches which controller this reader watches, live -- e.g. from
-        Settings. Only records the new target: the poll thread notices the
-        change itself and calls _release_all_held() (firing "up" for anything
-        held on the old device) -- held state is poll-thread-only, so
-        resetting it here would race that thread and skip the releases."""
+        """Switch controllers live. Only records the target; the poll thread
+        releases held buttons itself, since resetting them here would race it."""
         with self._lock:
             self._index = new_index
             if not _IS_WINDOWS:
@@ -281,15 +214,8 @@ class ControllerReader:
                 self._any_subscribers.remove(callback)
 
     def snapshot(self) -> ControllerSnapshot:
-        """Thread-safe point-in-time read of this controller's ENTIRE
-        current state -- every digital button, both trigger depths (0-255,
-        not just the on/off TRIGGER_THRESHOLD test on_button_down/up
-        already do), and both analog sticks. For poe2bot/controller.py's
-        passthrough mode (see its own module docstring), which needs
-        continuous analog state on_button_down/up were never designed to
-        expose. Safe to call from any thread, at any rate -- always just a
-        read of whatever the poll thread most recently observed, never a
-        blocking call of its own."""
+        """Non-blocking, thread-safe copy of the latest buttons, trigger
+        depths, and stick positions, for controller.py's passthrough."""
         with self._lock:
             if _IS_WINDOWS:
                 buttons = {name: bool(self._prev_mask & bit) for name, bit in _BUTTON_BITS.items()}
@@ -330,8 +256,7 @@ class ControllerReader:
             time.sleep(POLL_INTERVAL_S)
             slot = self._effective_xinput_index()
             if slot != last_slot:
-                # Switched devices -- release anything held on the old one rather
-                # than letting the new one's first read look like fresh edges.
+                # Switched devices: release whatever was held on the old one.
                 self._release_all_held()
                 last_slot = slot
             if slot is None or _xinput_get_state(slot, ctypes.byref(state)) != _ERROR_SUCCESS:
@@ -344,14 +269,8 @@ class ControllerReader:
 
     def _process_snapshot(self, mask: int, left_trigger: int, right_trigger: int,
                            lx: int = 0, ly: int = 0, rx: int = 0, ry: int = 0):
-        """The actual edge-detection logic, isolated from the ctypes polling
-        mechanics above so it can be exercised directly with synthetic
-        values in tests -- no real XInput/hardware needed to verify it.
-        lx/ly/rx/ry (each -32768..32767, XInput's own native range and sign
-        convention -- positive y = pushed up) default to 0 so existing
-        button/trigger-only callers (and tests) don't need updating just to
-        keep working; snapshot()'s stick reporting depends on real values
-        actually being passed, though."""
+        """Edge detection, separate from ctypes polling so tests can feed
+        synthetic values. Sticks are XInput's -32768..32767, positive y = up."""
         newly_pressed = mask & ~self._prev_mask
         newly_released = self._prev_mask & ~mask
         self._prev_mask = mask
@@ -376,19 +295,10 @@ class ControllerReader:
     # ---- Linux/evdev backend -------------------------------------------------
 
     def _candidate_gamepad_paths(self):
-        """Every /dev/input/event* device that looks like a gamepad (reports
-        at least one of _GAMEPAD_INDICATOR_CODES), in a stable sorted-by-path
-        order -- the closest Linux equivalent of "XInput slots 0-3," used
-        with CONTROLLER_INDEX picking the Nth one. Opens each device only
-        briefly to check its capabilities, not to read from it.
-
-        Logs a one-time diagnostic dump of EVERY /dev/input device seen
-        (path, name, whether it looks gamepad-like) when nothing qualifies
-        -- on a Steam Deck in particular, the built-in controls are normally
-        owned by Steam Input and simply don't appear as a generic gamepad to
-        an app that isn't currently being run/targeted through Steam, so
-        "nothing found" is the expected, common case there, not necessarily
-        a bug -- see README's Steam Deck section."""
+        """Gamepad-like /dev/input/event* paths, sorted, excluding our own
+        virtual pad; CONTROLLER_INDEX picks the Nth. If none, logs a one-time
+        dump of all devices -- common on a Steam Deck, where Steam Input hides
+        the built-in controls from apps it isn't running."""
         paths = []
         seen = []
         for path in sorted(evdev.list_devices()):
@@ -414,7 +324,7 @@ class ControllerReader:
 
     def _log_device_dump_once(self, seen):
         if self._warned_disconnected.already_warned:
-            return  # already dumped this info on a previous scan -- don't spam it every rescan interval
+            return  # don't repeat on every rescan
         if not seen:
             log.info("no /dev/input devices found at all")
             return
@@ -441,11 +351,8 @@ class ControllerReader:
             return None
         abs_caps = dict(device.capabilities(absinfo=True).get(ecodes.EV_ABS, []))
         self._axis_max = {code: (abs_caps[code].max or 255) for code in _TRIGGER_AXES if code in abs_caps}
-        # Unlike the triggers above (always assumed to start at 0), a stick axis'
-        # actual reported range varies by device/driver -- captured here rather
-        # than assumed, same reasoning as _axis_max. Skips an axis reporting
-        # min==max (a broken/absent range) rather than dividing by zero later;
-        # such an axis just reads as permanently centered (0.0) instead.
+        # Stick ranges vary by device. Axes with min == max are skipped and read
+        # as centered.
         self._stick_range = {
             code: (abs_caps[code].min, abs_caps[code].max)
             for code in _STICK_AXES if code in abs_caps and abs_caps[code].max != abs_caps[code].min
@@ -480,21 +387,15 @@ class ControllerReader:
                     continue
                 self._warned_disconnected.clear()
             try:
-                # select() with a bounded timeout, rather than device.read_loop()'s
-                # unbounded blocking read, so set_index() takes effect within one
-                # timeout period even while the current device sits idle (no new
-                # events at all) -- a blocking read_loop() would otherwise only
-                # ever notice a generation change in between actual events,
-                # which might never come from a device the user has switched away
-                # from.
+                # Bounded select() instead of read_loop() so set_index() is
+                # noticed even while the device sends no events.
                 ready, _, _ = select.select([device.fd], [], [], _EVDEV_SELECT_TIMEOUT_S)
                 if ready:
                     for event in device.read():
                         self._handle_evdev_event(event)
             except (OSError, BlockingIOError):
-                # The device disappeared (unplugged, or the kernel dropped it) --
-                # drop it and fall back to rescanning on the next iteration,
-                # firing "up" for anything held so held-trigger rotations stop.
+                # Device gone: rescan next iteration, releasing held buttons so
+                # held-trigger rotations stop.
                 try:
                     device.close()
                 except OSError:
@@ -522,8 +423,7 @@ class ControllerReader:
     def _handle_hat_axis(self, code, value):
         previous = self._hat_state.get(code, 0)
         if value == previous:
-            return  # unchanged reading -- a real device can report the same
-                     # value repeatedly while held; must not re-release+re-press
+            return  # repeated value while held; not a new press
         side_map = _HAT_AXIS_TO_BUTTONS[code]
         if previous != 0:
             self._note_released(side_map.get(previous))
@@ -543,18 +443,9 @@ class ControllerReader:
             self._note_released(name)
 
     def _handle_stick_axis(self, code, value):
-        """Normalizes a raw ABS_X/Y/RX/RY reading to -1.0..1.0 using this
-        device's own reported range (see _open_evdev_device), for
-        snapshot()'s passthrough support -- on_button_down/up never
-        tracked analog stick position at all, only buttons/triggers/hat.
-
-        No Y sign flip: confirmed on real Steam Deck hardware that the
-        Deck's own evdev-exposed Y axis already matches XInput/vgamepad's
-        up-positive convention directly -- an earlier version of this
-        method inverted Y on the (wrong, for this hardware at least)
-        assumption that evdev's classic down-positive joystick convention
-        would apply here too; that made passthrough-driven movement move
-        the wrong vertical direction in-game."""
+        """Normalize a stick axis to -1.0..1.0 using the device's range. No Y
+        flip: the Steam Deck's evdev Y axis is already up-positive, like
+        XInput/vgamepad (verified on hardware)."""
         side, axis = _STICK_AXES[code]
         axis_min, axis_max = self._stick_range.get(code, (-32768, 32767))
         span = axis_max - axis_min
@@ -564,9 +455,8 @@ class ControllerReader:
             self._stick_raw[side] = (normalized, y) if axis == "x" else (x, normalized)
 
     def _note_pressed(self, button_name: str):
-        # _held mutation locked (for snapshot()'s cross-thread reads); _dispatch
-        # itself takes the same lock again for its own subscriber-list read, so
-        # it must run AFTER this block releases it, not nested inside it.
+        # Locked for snapshot(); _dispatch takes the same (non-reentrant) lock,
+        # so call it after releasing.
         with self._lock:
             if button_name in self._held:
                 return
@@ -585,11 +475,8 @@ class ControllerReader:
     # ---- shared ---------------------------------------------------------------
 
     def _handle_disconnected(self):
-        """Also fires an "up" dispatch for anything that was actively held at
-        the moment the controller drops out (unplugged, battery died, etc.)
-        -- otherwise a rotation held-triggered by one of its buttons would
-        have no way to ever learn it was "released" and would loop forever
-        with no physical button left to lift."""
+        """Release everything held, so a held-trigger rotation doesn't loop
+        forever after the controller drops out; then warn once."""
         self._release_all_held()
 
         def warn():
@@ -604,9 +491,7 @@ class ControllerReader:
         self._warned_disconnected.warn_once(warn)
 
     def _release_all_held(self):
-        """Dispatches an "up" for everything currently held and resets all
-        tracked state to neutral -- shared by _handle_disconnected and the
-        XInput loop's switch away from the virtual pad's slot."""
+        """Dispatch "up" for everything held and reset all state to neutral."""
         if _IS_WINDOWS:
             if self._prev_mask or any(self._prev_trigger.values()):
                 for name, bit in _BUTTON_BITS.items():
@@ -648,9 +533,7 @@ _singleton_lock = threading.Lock()
 
 
 def get_controller_reader() -> ControllerReader:
-    """Lazy module-level singleton -- the polling thread only starts once
-    something actually needs controller input (a rotation binds a controller
-    hotkey, or a capture flow starts), not for every keyboard-only user."""
+    """Lazy singleton, so keyboard-only users never start the poll thread."""
     global _singleton
     with _singleton_lock:
         if _singleton is None:
@@ -659,35 +542,15 @@ def get_controller_reader() -> ControllerReader:
 
 
 def peek_controller_reader():
-    """The current ControllerReader singleton, or None if nothing has
-    triggered its lazy creation yet. For callers that want to update it
-    live ONLY if it already exists -- e.g. applying a changed
-    CONTROLLER_INDEX from Settings -- without themselves accidentally
-    starting its polling thread as a side effect for a keyboard-only user
-    who's never touched anything controller-related."""
+    """The singleton if it exists, else None -- without creating it."""
     return _singleton
 
 
 def linux_no_gamepad_visible() -> bool:
-    """True only on Linux, with evdev installed, and evdev currently sees
-    ZERO gamepad-like /dev/input devices system-wide -- the "Steam Input
-    owns the Deck's own controls, and a plain terminal-launched app never
-    gets a virtual gamepad" case README's Steam Deck section documents (see
-    _candidate_gamepad_paths' own docstring). False on Windows, if evdev
-    isn't installed at all, or if at least one gamepad-like device IS
-    currently visible -- whether or not it's the one CONTROLLER_INDEX
-    happens to point at.
-
-    Cheap and synchronous (opens each /dev/input device only briefly to
-    read its capabilities, the same one-off scan
-    _candidate_gamepad_paths() already does on every rescan) -- meant to be
-    called right from the Tk thread, e.g. before starting a physical-press
-    hotkey capture, to warn upfront instead of silently waiting forever for
-    a Deck button press evdev can never see. Also starts the
-    ControllerReader singleton's polling thread as a side effect (via
-    get_controller_reader()) if it hasn't already -- harmless here since a
-    caller checking this is, by definition, about to want controller input
-    anyway."""
+    """True on Linux with evdev when no gamepad-like device is visible at
+    all (typically Steam Input owning the Deck's controls). Cheap enough for
+    the Tk thread, so capture can warn instead of waiting forever. Creates the
+    reader as a side effect."""
     if _IS_WINDOWS or evdev is None:
         return False
     return not get_controller_reader()._candidate_gamepad_paths()

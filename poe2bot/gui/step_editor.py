@@ -9,10 +9,8 @@ from poe2bot.gui.controller_map_window import ControllerMapWindow
 from poe2bot.gui.tree_location import Location
 from poe2bot.models import ConditionGroup, SkillConditionGroup, Step, iter_steps, replace_step_fields
 
-# (StringVar attr, Entry attr, parser, allow_blank, Step field name, display label) for
-# every numeric field on the Selected Step form -- drives _read_step_form's per-field
-# validation below. Conditions (including what used to be a separate Cooldown/Buff
-# Check) have their own, independent numeric fields -- see ConditionsMixin.
+# (StringVar attr, Entry attr, parser, allow_blank, Step field, label) for each
+# numeric field on the Selected Step form; drives _read_step_form's validation.
 _NUMERIC_FIELDS = (
     ("step_delay_var", "step_delay_entry", int, False, "delay_ms", "Delay"),
     ("step_jitter_var", "step_jitter_entry", int, False, "jitter_ms", "Jitter"),
@@ -23,73 +21,43 @@ _NUMERIC_FIELDS = (
 
 
 class StepEditorMixin:
-    """The step Treeview and the "Selected Step" editing form: reading/writing
-    it, the reset helpers that blank it for a fresh step (also called from
-    RotationListMixin when switching rotations), Add/Update/Remove/Copy/
-    Paste/Move, and mapping a controller or mouse button directly into the
-    Key field. Mixed into App (see poe2bot/gui/app.py).
+    """The step Treeview and the Selected Step form: reading/writing it,
+    bulk-editing several selected steps, Add Step/Add Sleep, Remove, Copy/
+    Paste, Move, and binding a controller or mouse button to the Key field.
+    Mixed into App.
 
-    The controller-button map (poe2bot/gui/controller_map_window.py) is a
-    click-to-choose picker, not a physical-press capture like the mouse
-    button one below or the rotation-level hotkey/cancel/reset/pause binds
-    in poe2bot/gui/hotkeys_ui.py -- deliberately, since it's the only
-    reliable way to bind a Steam Deck's own built-in controls (they're
-    normally owned by Steam Input and never reach evdev unless poe2bot
-    itself is launched through Steam; see README's Steam Deck section).
+    The controller map is a click-to-choose picker rather than a physical-
+    press capture because that's the only reliable way to bind a Steam Deck's
+    built-in controls (Steam Input owns them; see README's Steam Deck section).
 
-    self.editing_steps is a heterogeneous list of Step | ConditionGroup (see
-    poe2bot/models.py), and a ConditionGroup's own `entries` is the same
-    kind of heterogeneous list one level down -- a ConditionGroup may nest
-    inside another ConditionGroup to any depth (up to
-    models.MAX_GROUP_NESTING_DEPTH). A Step's own `conditions` list is
-    ALSO heterogeneous -- Condition | SkillConditionGroup -- but never nests
-    (a SkillConditionGroup's own `conditions` are always plain Conditions).
-    Every tree row is addressed by a 4-tuple (group_path, step_idx, cond_idx,
-    subcond_idx):
-      group_path is a tuple of ints -- the chain of ConditionGroup indices
-      (each relative to its own parent list) leading to whichever list
-      step_idx/cond_idx index into. () means "the top level,"
-      self.editing_steps itself; a non-empty path descends through nested
-      groups' own `entries` one level per element.
-        (path, None, None, None)  -- the ConditionGroup AT `path` itself, its own header row
-        (path, s, None, None)     -- a Step at local index s within the list `path` names
-        (path, s, c, None)        -- that Step's c'th entry in .conditions -- EITHER a plain
-                                      Condition's own row, OR (when that entry is a
-                                      SkillConditionGroup) that group's own header row. The
-                                      tuple shape alone does not distinguish these two -- check
-                                      _is_skill_group_entry, or just use _condition_at, which
-                                      already resolves through a group when there is one.
-        (path, s, c, k)           -- only ever valid when conditions[c] is a SkillConditionGroup:
-                                      its k'th nested plain Condition (never another group).
-    `_parse_tree_iid` is the single place that turns a tree iid string into
-    this tuple; `_steps_list_for(group_path)` turns `group_path` into the
-    actual list a `step_idx` indexes into (self.editing_steps, or some
-    nested group's own .entries); `_group_at(group_path)` returns the
-    ConditionGroup object at `path` itself (path must be non-empty);
-    `_skill_group_at`/`_skill_group_children_for`/`_condition_at` are the
-    one-level-deeper counterparts for a Step's own SkillConditionGroups. See
-    poe2bot/gui/condition_groups.py for the rotation-level group's own
-    editor/creation flow, poe2bot/gui/skill_condition_groups.py for the
-    parallel per-skill group editor and creation flow, and
-    poe2bot/gui/drag_drop.py for reordering/reparenting (including nesting a
-    group inside another, or a condition into/out of a SkillConditionGroup)
-    across these lists.
+    self.editing_steps is a list of Step | ConditionGroup, and a
+    ConditionGroup's `entries` is the same kind of list, nesting up to
+    models.MAX_GROUP_NESTING_DEPTH. A Step's `conditions` is a list of
+    Condition | SkillConditionGroup, which does not nest further. Every tree
+    row is addressed by (group_path, step_idx, cond_idx, subcond_idx), where
+    group_path is the chain of ConditionGroup indices down to the list that
+    step_idx indexes (() = self.editing_steps):
+        (path, None, None, None)  -- the ConditionGroup at `path` (its header row)
+        (path, s, None, None)     -- Step s in the list `path` names
+        (path, s, c, None)        -- that step's conditions[c]: a plain Condition
+                                     OR a SkillConditionGroup header. The shape
+                                     can't tell which; use _is_skill_group_entry,
+                                     or _condition_at for the plain case.
+        (path, s, c, k)           -- child k of the SkillConditionGroup at c
+    _parse_tree_iid/_location_iid convert between iids and these tuples;
+    _steps_list_for(path) gives the list step_idx indexes, _group_at(path) the
+    group itself, and _skill_group_at/_skill_group_children_for/_condition_at
+    do the same one level down.
     """
 
     # ---- controller-button map for the Key field ----------------------------
 
     def _on_map_step_key_clicked(self):
-        # Synchronous, unlike the physical-press captures below -- Controller
-        # MapWindow is a click-to-choose Toplevel, not a blocking wait on
-        # hardware input, so there's no worker thread/status_queue hop needed,
-        # and no other bind button needs disabling while it's open (its own
-        # grab_set() already prevents interacting with the rest of the editor).
+        # A modal picker (grab_set), not a hardware wait, so no worker thread
+        # and no need to disable the other bind buttons.
         ControllerMapWindow(self, self.controller_type, self._on_step_key_mapped)
 
     def _on_step_key_mapped(self, key: str):
-        # No display_name() indirection needed here, unlike the four rotation-
-        # level captures -- the Key field is a plain editable Entry that
-        # already shows raw text (e.g. "controller:a"), not a read-only label.
         self.step_key_var.set(key)
 
     # ---- mouse-button capture for the Key field -----------------------------
@@ -104,21 +72,14 @@ class StepEditorMixin:
         self.status_queue.put(("__step_mouse_capture__", key))
 
     def _on_step_mouse_captured(self, key: str):
-        # Same raw-text Entry as _on_step_key_mapped -- e.g. "mouse:left".
         self.step_key_var.set(key)
         self.capture_step_mouse_btn.config(text="Capture Mouse Button")
         self._set_bind_buttons_enabled(True)
 
     def _reset_step_core_fields(self):
-        """Blank defaults for a step not yet filled in. Shared by every place
-        that must guarantee the step-editing form isn't showing stale data
-        left over from whatever step or rotation was previously open --
-        _discard_selected_step_edits (an untouched selection), and
-        _new_rotation/_load_rotation_into_form (switching rotations). Every
-        .set() below is a programmatic reset, not a user edit -- wrapped in
-        _autosave_suppressed() so it never misfires an autosave onto
-        whatever step/condition/group happened to be selected before this
-        ran (see AutosaveMixin, poe2bot/gui/autosave.py)."""
+        """Blanks the step form and clears every "selected" reference, e.g.
+        when switching rotations. Autosave is suppressed so the reset can't be
+        saved onto whatever was selected before."""
         with self._autosave_suppressed():
             self.step_name_var.set("Skill")
             self.step_key_var.set("")
@@ -132,22 +93,19 @@ class StepEditorMixin:
             self.gate_editor_section.set_collapsed(True)
             self._clear_form_errors()
             self._set_step_panels_visible(True)
+            self._set_step_form_target(None)
             self._update_toggle_step_enabled_button()
-        # Blanking the form always means nothing is meaningfully "selected" for
-        # auto-commit/dirty-check purposes, even for call sites (_new_rotation,
-        # _load_rotation_into_form) that never touch self.tree's own selection
-        # and so would otherwise leave this pointing at a step from a rotation
-        # that isn't even open anymore.
+        # Cleared even when the tree selection isn't touched, or these could
+        # point into a rotation that is no longer open.
         self._selected_step_ref = None
         self._selected_group_ref = None
         self._selected_skill_group_ref = None
+        self._bulk_step_refs = None
+        self._set_step_fields_bulk_mode(False)
 
     def _clear_form_errors(self):
-        """Resets every numeric Entry's invalid-state highlight and hides the
-        shared error label -- called whenever the form is about to show a
-        different step (or a blank one), so a discarded error left over from
-        whichever step was previously loaded can never visually leak onto
-        this one."""
+        """Clears the numeric fields' invalid highlight and the error label, so
+        a previous step's error isn't shown on the next one."""
         for _var_attr, entry_attr, _parser, _allow_blank, _key, _label in _NUMERIC_FIELDS:
             getattr(self, entry_attr).state(["!invalid"])
         self.step_form_error_var.set("")
@@ -156,21 +114,15 @@ class StepEditorMixin:
     # ---- addressing: tree iid <-> (group_path, step_idx, cond_idx) ------------
 
     def _steps_list_for(self, group_path):
-        """The actual list a `step_idx` indexes into: self.editing_steps
-        (top-level) when `group_path` is empty, else the `.entries` of the
-        ConditionGroup found by descending through `group_path` one nested
-        level at a time."""
+        """The list a step_idx indexes: editing_steps for (), else the
+        `.entries` of the group at `group_path`."""
         entries = self.editing_steps
         for idx in group_path:
             entries = entries[idx].entries
         return entries
 
     def _group_at(self, group_path):
-        """The ConditionGroup object AT `group_path` itself (must be
-        non-empty) -- the counterpart to _steps_list_for, which instead
-        returns what that group holds. Used anywhere a group's own
-        condition/entries need editing in place (recalibrating, applying
-        the Rotation Conditions form, patching its tree row)."""
+        """The ConditionGroup at `group_path` (must be non-empty)."""
         entries = self.editing_steps
         group = None
         for idx in group_path:
@@ -183,48 +135,31 @@ class StepEditorMixin:
         return isinstance(entry, SkillConditionGroup)
 
     def _condition_entry_at(self, group_path, step_idx, cond_idx):
-        """The raw object at position cond_idx of that step's own
-        .conditions -- a plain Condition, or a SkillConditionGroup. Callers
-        that need one specifically should check _is_skill_group_entry first
-        -- the same division of labor _steps_list_for/_group_at already
-        have one level up."""
+        """That step's conditions[cond_idx]: a Condition or a SkillConditionGroup."""
         return self._steps_list_for(group_path)[step_idx].conditions[cond_idx]
 
     def _skill_group_at(self, group_path, step_idx, cond_idx):
-        """The SkillConditionGroup at (group_path, step_idx, cond_idx)
-        itself -- caller already knows it is one (see
-        _is_skill_group_entry) -- the counterpart to _group_at, one level
-        down."""
+        """The SkillConditionGroup at that location (caller knows it is one)."""
         return self._condition_entry_at(group_path, step_idx, cond_idx)
 
     def _skill_group_children_for(self, group_path, step_idx, cond_idx):
-        """The list a subcond_idx indexes into -- the generalized
-        counterpart to _steps_list_for, one level further down."""
+        """The list a subcond_idx indexes (that group's .conditions)."""
         return self._skill_group_at(group_path, step_idx, cond_idx).conditions
 
     def _condition_at(self, group_path, step_idx, cond_idx, subcond_idx=None):
-        """The plain Condition a full location's trailing (cond_idx,
-        subcond_idx) addresses -- resolves through a Skill Condition Group
-        when subcond_idx is given, otherwise indexes .conditions directly
-        (caller's responsibility to already know that slot isn't a group,
-        when subcond_idx is None)."""
+        """The plain Condition at that location, resolving through a Condition
+        Group when subcond_idx is given. With subcond_idx None, the caller must
+        know conditions[cond_idx] isn't a group."""
         if subcond_idx is None:
             return self._condition_entry_at(group_path, step_idx, cond_idx)
         return self._skill_group_children_for(group_path, step_idx, cond_idx)[subcond_idx]
 
     @staticmethod
     def _parse_tree_iid(iid: str):
-        """Turns a tree iid string into a (group_path, step_idx, cond_idx,
-        subcond_idx) location -- see this class's own docstring for the
-        shapes this recognizes -- or None if `iid` doesn't parse.
-        `group_path` is a (possibly empty) tuple of ints: any number of
-        "group-N" segments, each one nesting level deeper, optionally
-        followed by a "step-N" segment (and that optionally followed by a
-        "cond-N" segment, itself optionally followed by a "sub-N" segment).
-        An iid ending right after its last "group-N" segment names that
-        group's own header row (step_idx/cond_idx/subcond_idx all None); a
-        "-sub-K" segment can never appear without an immediately preceding
-        "-cond-N" segment."""
+        """Parses an iid like "group-0-group-2-step-1-cond-0-sub-3" into a
+        Location, or None if malformed. Any number of "group-N" segments, then
+        optional "step-N", "cond-N", "sub-N" in that order; ending after a
+        group segment names that group's header row."""
         parts = iid.split("-")
         if len(parts) % 2 != 0:
             return None
@@ -261,13 +196,10 @@ class StepEditorMixin:
 
     @staticmethod
     def _location_iid(group_path, step_idx, cond_idx=None, subcond_idx=None) -> str:
-        """The inverse of _parse_tree_iid -- builds the iid string for a
-        given location, so callers that just computed/moved to a location
-        (reselecting after a reorder, a paste, etc.) don't have to know the
-        string format themselves."""
+        """The inverse of _parse_tree_iid."""
         prefix = "".join(f"group-{g}-" for g in group_path)
         if step_idx is None:
-            return prefix[:-1]  # drop the trailing "-" -- this path's own deepest group header row
+            return prefix[:-1]  # the group header row; drop the trailing "-"
         base = f"{prefix}step-{step_idx}"
         if cond_idx is None:
             return base
@@ -275,10 +207,8 @@ class StepEditorMixin:
         return base if subcond_idx is None else f"{base}-sub-{subcond_idx}"
 
     def _find_step_location(self, step) -> tuple:
-        """(group_path, step_idx) locating `step` (by identity) anywhere in
-        self.editing_steps -- top-level or nested inside a ConditionGroup at
-        any depth -- or None if it's no longer present at all (e.g. removed
-        since being selected)."""
+        """(group_path, step_idx) of `step`, found by identity at any depth, or
+        None if it has been removed."""
         def search(entries, path):
             for i, entry in enumerate(entries):
                 if entry is step:
@@ -291,12 +221,7 @@ class StepEditorMixin:
         return search(self.editing_steps, ())
 
     def _all_step_locations_in_order(self):
-        """Every (group_path, step_idx) Step location in self.editing_steps,
-        in top-to-bottom tree order -- a top-level step or group by its own
-        position, each group's nested entries immediately after it in their
-        own order, recursively. Used to give a multi-selection spanning
-        several groups (or several nesting depths) a stable,
-        visually-sensible order for Copy."""
+        """Every Step's (group_path, step_idx), in top-to-bottom tree order."""
         locations = []
 
         def walk(entries, path):
@@ -309,11 +234,8 @@ class StepEditorMixin:
         return locations
 
     def _current_group_scope(self):
-        """Which group (if any) a newly-added step (Add Step/Add Sleep)
-        should land in: the group currently in scope via the tree selection
-        -- its own header row, or one of its nested steps/conditions -- or
-        () for top-level. Multi-selection or no selection both mean
-        top-level, same as today's "append to the end" default."""
+        """The group_path a new step goes into: that of the single selected
+        row, or () (top level) for no selection or a multi-selection."""
         selection = self.tree.selection()
         if len(selection) != 1:
             return ()
@@ -321,12 +243,9 @@ class StepEditorMixin:
         return parsed[0] if parsed is not None else ()
 
     def _selected_owning_step_location(self):
-        """(group_path, step_idx) for whichever step is in scope for an
-        action that attaches to a step regardless of whether the step
-        itself or one of its conditions is selected (Add Condition) --
-        rejects a group header row (step_idx is None), which has its own
-        single condition edited via the separate Rotation Conditions
-        section, not a list of per-step Conditions."""
+        """(group_path, step_idx) of the single selected step, or the step
+        owning the selected condition, for adding a condition to it. None
+        (with a popup) otherwise, including for a Section Gate row."""
         selection = self.tree.selection()
         if not selection:
             messagebox.showinfo("No step selected", "Select a step (or one of its conditions) first.")
@@ -341,13 +260,9 @@ class StepEditorMixin:
         return parsed[0], parsed[1]
 
     def _current_toggle_target(self):
-        """(group_path, step_idx) for whichever single step is in scope for
-        the Disable/Enable Step button -- same resolution as
-        _selected_owning_step_location (a step's own row or one of its
-        conditions), but silent (None, no popup) when nothing/the wrong
-        thing is selected, since this is also polled reactively on every
-        selection change (see _update_toggle_step_enabled_button) rather
-        than only in response to a click."""
+        """Like _selected_owning_step_location but silent (no popup), since it
+        is also polled on every selection change for the Disable/Enable Step
+        button."""
         selection = self.tree.selection()
         if len(selection) != 1:
             return None
@@ -358,15 +273,12 @@ class StepEditorMixin:
             if not 0 <= parsed[1] < len(self._steps_list_for(parsed[0])):
                 return None
         except (IndexError, AttributeError):
-            return None  # a stale row from a tree that hasn't been rebuilt yet
+            return None  # a stale row; the tree hasn't been rebuilt yet
         return parsed[0], parsed[1]
 
     def _update_toggle_step_enabled_button(self):
-        """Refreshes the Skill Steps section's Disable/Enable Step button to
-        reflect whichever step is currently in scope -- labeled for the
-        action it will perform, and disabled entirely when there's no
-        single step to toggle (nothing selected, a condition group's own
-        row, or a multi-selection)."""
+        """Labels the Disable/Enable Step button for the step in scope, or
+        disables it when there's no single step."""
         location = self._current_toggle_target()
         if location is None:
             self.toggle_step_enabled_btn.config(text="Disable Step", state="disabled")
@@ -379,7 +291,7 @@ class StepEditorMixin:
     def _on_toggle_step_enabled_clicked(self):
         location = self._current_toggle_target()
         if location is None:
-            return  # the button is disabled in this state -- shouldn't be reachable
+            return  # the button is disabled in this state
         group_path, step_idx = location
         step = self._steps_list_for(group_path)[step_idx]
         step.enabled = not step.enabled
@@ -390,26 +302,15 @@ class StepEditorMixin:
     # ---- step editing ----------------------------------------------------
 
     def _refresh_steps_tree(self):
-        # Steps/groups don't have stable ids of their own, only a position that
-        # shifts on every add/remove/reorder -- so "was this row open?" is
-        # tracked by object identity (stable across a reorder/move, since those
-        # just relocate the same objects) rather than by index, otherwise a
-        # manual collapse/expand would silently jump to whatever step/group
-        # next lands at that same row number instead of following the one the
-        # user actually toggled. The tree's current rows still reflect the
-        # PREVIOUS render, so each row's open state is read through the
-        # iid -> object map recorded when it was inserted (below), not by
-        # re-deriving iids from today's (possibly reordered) objects.
+        # Open/closed state is tracked by object identity, not index, so it
+        # follows a row across reorders. The current rows are from the previous
+        # render, so read them through the iid -> object map saved at insert.
         previously_open = set()
         previously_closed = set()
         for iid, entry in self._steps_tree_row_objs.items():
             if self.tree.exists(iid) and self.tree.get_children(iid):
-                # No children -> no expand arrow was ever shown for this row, so its
-                # "open" flag reflects nothing the user actually did. Leaving it
-                # untracked (neither previously_open nor previously_closed) means
-                # open_state() below falls through to default_open once this entry
-                # gains its first child, instead of being stuck "closed" forever
-                # just because it briefly rendered with none.
+                # Childless rows had no arrow, so their flag means nothing; leave
+                # them untracked so they get default_open once they have children.
                 (previously_open if self.tree.item(iid, "open") else previously_closed).add(id(entry))
 
         def open_state(entry, default_open: bool) -> bool:
@@ -429,7 +330,7 @@ class StepEditorMixin:
                 if isinstance(entry, ConditionGroup):
                     group_path = path + (i,)
                     group_iid = self._location_iid(group_path, None)
-                    self.tree.insert(parent_iid, tk.END, iid=group_iid, text=self._condition_summary(entry.condition),
+                    self.tree.insert(parent_iid, tk.END, iid=group_iid, text=self._gate_row_text(entry.condition),
                                       values=("", "", "", "", "", ""), open=open_state(entry, bool(entry.entries)))
                     self._steps_tree_row_objs[group_iid] = entry
                     insert_entries(entry.entries, group_path)
@@ -460,16 +361,12 @@ class StepEditorMixin:
 
     @staticmethod
     def _step_row_tags(step) -> tuple:
-        """The Treeview tags for one step's own row -- just "step_disabled"
-        (grays out the whole row, see app.py's tag_configure) while the
-        step is disabled, otherwise none."""
+        """("step_disabled",) for a disabled step (grays the row), else ()."""
         return () if step.enabled else ("step_disabled",)
 
     @staticmethod
     def _step_row_text_and_key(step) -> tuple:
-        """(display label, Key column text) for one step's tree row --
-        shared by _refresh_steps_tree (building every row) and
-        _update_step_row (patching one row in place)."""
+        """(display label, Key column text) for a step's tree row."""
         if step.key is None:
             key_col, fallback_label = "(no key)", "No Key"
         elif step.key == "":
@@ -479,37 +376,25 @@ class StepEditorMixin:
         return step.name or fallback_label, key_col
 
     def _update_step_row(self, location: tuple):
-        """Patches one step's row in place (text + column values only)
-        instead of the full delete-and-reinsert _refresh_steps_tree does --
-        used after an auto-committed edit (_commit_previous_step_edits_if_changed)
-        specifically because that full rebuild does not preserve the tree's
-        selection, which would otherwise silently swallow whatever row the
-        user was actually navigating to when the commit fired. Doesn't touch
-        this step's condition child rows -- nothing about a numeric-field
-        edit ever changes those."""
+        """Updates one step's row text and values in place. Used after edits
+        instead of _refresh_steps_tree, whose full rebuild loses the tree
+        selection (e.g. the row the user is navigating to)."""
         group_path, step_idx = location
         step = self._steps_list_for(group_path)[step_idx]
         iid = self._location_iid(group_path, step_idx)
         if not self.tree.exists(iid):
             return
         label, key_col = self._step_row_text_and_key(step)
-        # Merges "step_disabled" in/out of whatever tags this row already has
-        # (rather than replacing them outright) so an in-flight drag's
-        # "drop_target" tag -- set directly via tree.item(iid, tags=...), see
-        # DragDropMixin -- can never be silently wiped out by an autosave-
-        # triggered field edit landing at the same moment.
+        # Merge rather than replace the tags, so an in-progress drag's
+        # "drop_target" tag survives an autosave.
         tags = (set(self.tree.item(iid, "tags")) - {"step_disabled"}) | set(self._step_row_tags(step))
         self.tree.item(iid, text=label, values=(
             key_col, step.delay_ms, step.jitter_ms, step.hold_ms, step.hold_jitter_ms, step.repeat_count),
             tags=tuple(tags))
 
     def _update_condition_row(self, group_path, step_idx, cond_idx, subcond_idx=None):
-        """Patches one condition's row label in place -- same
-        preserve-the-tree-selection rationale as _update_step_row, used by
-        GateEditorMixin._apply_pending_condition_fields (called on every
-        keystroke via AutosaveMixin._autosave, so a full _refresh_steps_tree
-        rebuild here would drop the current selection after the very first
-        keystroke)."""
+        """Updates one condition row's label in place (see _update_step_row);
+        called on every keystroke in the detail editor."""
         iid = self._location_iid(group_path, step_idx, cond_idx, subcond_idx)
         if not self.tree.exists(iid):
             return
@@ -517,22 +402,22 @@ class StepEditorMixin:
         self.tree.item(iid, text=self._condition_summary(condition))
 
     def _update_skill_group_row(self, group_path, step_idx, cond_idx):
-        """Patches a Skill Condition Group's own header row label in place
-        -- same rationale as _update_condition_row, used by
-        GateEditorMixin._apply_pending_skill_group_fields."""
+        """Updates a Condition Group header row's label in place."""
         iid = self._location_iid(group_path, step_idx, cond_idx)
         if not self.tree.exists(iid):
             return
         self.tree.item(iid, text=self._skill_group_summary(self._skill_group_at(group_path, step_idx, cond_idx)))
 
     def _update_group_row(self, group_path):
-        """Patches a condition group's own header row label in place -- same
-        rationale as _update_condition_row, used by
-        GateEditorMixin._apply_pending_rotation_group_fields."""
+        """Updates a Section Gate header row's label in place."""
         iid = self._location_iid(group_path, None)
         if not self.tree.exists(iid):
             return
-        self.tree.item(iid, text=self._condition_summary(self._group_at(group_path).condition))
+        self.tree.item(iid, text=self._gate_row_text(self._group_at(group_path).condition))
+
+    @classmethod
+    def _gate_row_text(cls, condition) -> str:
+        return f"Section Gate: {cls._condition_summary(condition)}"
 
     @classmethod
     def _condition_summary(cls, condition) -> str:
@@ -584,18 +469,19 @@ class StepEditorMixin:
         elif group.action == "fire" and group.timeout_ms > 0:
             extra = f" (wait up to {group.timeout_ms}ms)"
         name = f"{group.name}: " if group.name else ""
-        return f"Skill Group: {name}{action_label} ({logic_label}, {count} condition{'' if count == 1 else 's'}){extra}"
+        return f"Group: {name}{action_label} ({logic_label}, {count} condition{'' if count == 1 else 's'}){extra}"
 
     def _on_select_step(self, _event):
-        # The condition editor still shows the previously selected object --
-        # write its edits back onto that object (by identity) before repopulating.
+        # The editors still show the previous selection; apply their edits to
+        # those objects (by identity) before repopulating.
         if not self._apply_pending_gate_edits():
             self.status_var.set("Discarded an unsaved, invalid condition edit.")
         self._commit_previous_step_edits_if_changed()
-        # Everything below is the code populating the form from whatever's
-        # newly selected, not the user typing/clicking -- suppressed so it
-        # can never misfire an autosave onto the PREVIOUSLY selected step/
-        # condition/group mid-populate (see AutosaveMixin, poe2bot/gui/autosave.py).
+        if not self._apply_bulk_step_edits():
+            self.status_var.set("Discarded an unsaved, invalid edit to the selected steps.")
+        self._bulk_step_refs = None
+        # Populating isn't a user edit; suppress autosave so it can't save onto
+        # the previous selection mid-populate.
         with self._autosave_suppressed():
             selection = self.tree.selection()
             if not selection:
@@ -604,15 +490,20 @@ class StepEditorMixin:
                 self._selected_skill_group_ref = None
                 self._populate_gate_editor(None, None)
                 self._set_step_panels_visible(True)
+                self._set_step_form_target(None)
                 self._update_toggle_step_enabled_button()
                 return
+            multi_steps = self._selected_step_rows()
+            if len(multi_steps) > 1:
+                self._populate_bulk_step_form(multi_steps)
+                return
+            self._set_step_fields_bulk_mode(False)
             parsed = self._parse_tree_iid(selection[0])
             if parsed is None:
                 return
             group_path, step_idx, cond_idx, subcond_idx = parsed
             if step_idx is None:
-                # A condition group's own header row is selected -- it has no Key/
-                # Delay/Hold/Repeat of its own, just the one condition gating it.
+                # A Section Gate header: no step fields, just its condition.
                 group = self._group_at(group_path)
                 self._selected_step_ref = None
                 self._selected_group_ref = group
@@ -625,6 +516,7 @@ class StepEditorMixin:
             self._selected_group_ref = None
             self._set_step_panels_visible(True)
             step = self._steps_list_for(group_path)[step_idx]
+            self._set_step_form_target(step)
             self._clear_form_errors()
 
             selected_condition = None
@@ -654,10 +546,7 @@ class StepEditorMixin:
             self.step_repeat_var.set(str(step.repeat_count))
             self.step_repeat_combine_hold_var.set(step.repeat_combine_hold)
             if cond_idx is not None:
-                # A condition/skill-group row is directly selected -- always show
-                # the editor, regardless of this step's smart per-step default/
-                # override below, since the user is clearly here to look at (or
-                # update) that specific row.
+                # A condition row is selected, so always expand the editor.
                 self.gate_editor_section.set_collapsed(False)
             else:
                 self.gate_editor_section.set_collapsed(
@@ -666,14 +555,119 @@ class StepEditorMixin:
             self._selected_step_core_snapshot = self._core_step_form_snapshot()
             self._update_toggle_step_enabled_button()
 
+    # ---- editing several selected steps at once -------------------------------
+
+    # (StringVar attr, Step field) for the fields a multi-step edit can change.
+    _BULK_FIELDS = (
+        ("step_delay_var", "delay_ms"), ("step_jitter_var", "jitter_ms"),
+        ("step_hold_var", "hold_ms"), ("step_hold_jitter_var", "hold_jitter_ms"),
+        ("step_repeat_var", "repeat_count"),
+    )
+
+    def _selected_step_rows(self):
+        """The Step objects whose own rows are selected, in tree order."""
+        selected = {(p[0], p[1]) for p in (self._parse_tree_iid(iid) for iid in self.tree.selection())
+                    if p is not None and p[1] is not None and p[2] is None}
+        return [self._steps_list_for(g)[s] for g, s in self._all_step_locations_in_order() if (g, s) in selected]
+
+    def _populate_bulk_step_form(self, steps):
+        """Shows the form for several steps: each field shows their shared value
+        or is blank where they differ, and only changed fields are applied (see
+        _apply_bulk_step_edits). Name and Key are disabled. Called with
+        autosave suppressed."""
+        self._selected_step_ref = None
+        self._selected_group_ref = None
+        self._selected_skill_group_ref = None
+        self._populate_gate_editor(None, None)
+        self._set_step_panels_visible(True)
+        self._clear_form_errors()
+        self._set_step_form_target(steps[0])
+        self.step_fields_group.configure(
+            text=f"Editing {len(steps)} Selected Steps (blank = values differ; a changed field applies to all)")
+        self._set_step_fields_bulk_mode(True)
+        self.step_name_var.set("")
+        self.step_key_var.set("")
+        for var_attr, field_name in self._BULK_FIELDS:
+            values = {getattr(st, field_name) for st in steps}
+            getattr(self, var_attr).set(str(values.pop()) if len(values) == 1 else "")
+        combine = {st.repeat_combine_hold for st in steps}
+        self.step_repeat_combine_hold_var.set(combine == {True})
+        self._bulk_step_refs = list(steps)
+        self._bulk_step_baseline = self._core_step_form_snapshot()
+        self._update_toggle_step_enabled_button()
+
+    def _set_step_fields_bulk_mode(self, bulk: bool):
+        state = "disabled" if bulk else "normal"
+        for widget_attr in ("step_name_entry", "step_key_entry", "map_step_key_btn", "capture_step_mouse_btn"):
+            widget = getattr(self, widget_attr, None)
+            if widget is not None:
+                widget.configure(state=state)
+
+    def _apply_bulk_step_edits(self) -> bool:
+        """Applies fields changed since _populate_bulk_step_form to every bulk
+        step (by identity). False, with an inline error and nothing applied,
+        if a changed field is invalid."""
+        steps = getattr(self, "_bulk_step_refs", None)
+        if not steps:
+            return True
+        current = self._core_step_form_snapshot()
+        baseline = self._bulk_step_baseline
+        if current == baseline:
+            return True
+        updates, bad = {}, []
+        # _BULK_FIELDS, _NUMERIC_FIELDS and snapshot items 2-6 all list
+        # Delay, Jitter, Hold, Hold Jitter, Repeat in the same order.
+        for idx, (_var_attr, field_name), numeric in zip(range(2, 7), self._BULK_FIELDS, _NUMERIC_FIELDS):
+            entry, label = getattr(self, numeric[1]), numeric[5]
+            text = current[idx].strip()
+            entry.state(["!invalid"])
+            if current[idx] == baseline[idx] or not text:
+                continue  # untouched, or cleared -- leave each step's own value
+            try:
+                value = int(text)
+                if value < 0 or (field_name == "repeat_count" and value < 1):
+                    raise ValueError
+                updates[field_name] = value
+            except ValueError:
+                entry.state(["invalid"])
+                bad.append(label)
+        if bad:
+            self.step_form_error_var.set(
+                f"Invalid: {', '.join(bad)} -- must be whole numbers (0 or more; Repeat 1 or more).")
+            self.step_form_error_label.pack(anchor="w", pady=(4, 0))
+            return False
+        self.step_form_error_var.set("")
+        self.step_form_error_label.pack_forget()
+        if current[7] != baseline[7]:
+            updates["repeat_combine_hold"] = current[7]
+        for step in steps:
+            for field_name, value in updates.items():
+                setattr(step, field_name, value)
+            location = self._find_step_location(step)
+            if location is not None:
+                self._update_step_row(location)
+        self._bulk_step_baseline = current
+        return True
+
+    def _set_step_form_target(self, step):
+        """Titles the form for `step`, or shows a placeholder prompt instead of
+        the fields when no step is selected."""
+        if step is None:
+            self.step_fields_group.configure(text="Selected Step")
+            self.step_fields_body.pack_forget()
+            self.step_form_placeholder.pack(anchor="w")
+            return
+        kind = "Sleep" if step.key == "" else "Step"
+        self.step_fields_group.configure(text=f"Editing Selected {kind} (changes save automatically)")
+        self.step_form_placeholder.pack_forget()
+        self.step_fields_body.pack(fill="x")
+
     def _section_collapse_state(self, step, key: str, default_collapsed: bool) -> bool:
         return self._section_collapse_overrides.get(id(step), {}).get(key, default_collapsed)
 
     def _on_section_toggled(self, key: str, collapsed: bool):
-        """The on_toggle callback wired to each CollapsibleSection -- fires
-        only on a user click, so it never overrides the smart per-step
-        default in _on_select_step above except when the user actually
-        chose to override it for this specific step."""
+        """CollapsibleSection on_toggle (user clicks only): remembers the
+        selected step's collapse choice, overriding the default."""
         selection = self.tree.selection()
         if not selection:
             return
@@ -685,15 +679,10 @@ class StepEditorMixin:
         self._section_collapse_overrides.setdefault(id(step), {})[key] = collapsed
 
     def _commit_previous_step_edits_if_changed(self):
-        """Writes the Selected Step form back onto whichever step it was
-        loaded from (by identity, not index -- stable across reorders), if
-        anything in it actually changed since _on_select_step last populated
-        it. Called right before _on_select_step loads a *different* row, so
-        navigating away from a step auto-saves an in-progress edit -- there
-        is no separate "Update Selected" step anymore. An edit that doesn't
-        parse is silently discarded rather than blocked, since this fires at
-        a navigation point (the user has already moved on), not a keystroke,
-        where a popup would be jarring."""
+        """Writes the form back onto the step it was loaded from (by identity)
+        if it changed, before _on_select_step loads another row. An invalid
+        edit is discarded with a status message, not a popup, since the user
+        has already moved on."""
         step = self._selected_step_ref
         if step is None:
             return
@@ -706,17 +695,15 @@ class StepEditorMixin:
                                        original_key=step.key, alt_key=step.alt_key, enabled=step.enabled)
         if parsed is None:
             self.status_var.set(f"Discarded an unsaved, invalid edit to '{step.name or step.key or 'a step'}'.")
-            self._clear_form_errors()  # discarded -- don't leave its error up for _confirm_leave_unsaveable_rotation
+            self._clear_form_errors()  # discarded, so don't leave its error showing
             return
         replace_step_fields(step, parsed)
         self._selected_step_core_snapshot = self._core_step_form_snapshot()
         self._update_step_row(location)
 
     def _core_step_form_snapshot(self) -> tuple:
-        """A cheap, side-effect-free snapshot of the Name/Key/Delay/.../Repeat
-        fields' raw values (deliberately raw strings, not parsed ints -- this
-        must never risk tripping the per-field validation just from being
-        computed). See _discard_selected_step_edits for how this is used."""
+        """The form fields' raw values, unparsed so taking a snapshot never
+        triggers validation. Used for change detection."""
         return (
             self.step_name_var.get(), self.step_key_var.get(),
             self.step_delay_var.get(), self.step_jitter_var.get(),
@@ -725,30 +712,16 @@ class StepEditorMixin:
         )
 
     def _read_step_form(self, conditions=None, is_new_step=True, original_key=None, alt_key=None, enabled=True):
-        """Builds a Step from the form's current contents, or None if any
-        numeric field fails to parse. Each field is validated independently
-        (rather than one try/except around all of them), so a bad field gets
-        its own red border via ttk's native "invalid" Entry state, and the
-        shared error label names exactly which field(s) are wrong instead of
-        a single generic message covering every possible field.
+        """Builds a Step from the form, or None if a numeric field is invalid
+        (each bad field is highlighted and named in the error label).
 
-        `enabled` (like `conditions`/`alt_key`) has no field of its own on
-        this form -- it's toggled separately via the Disable/Enable Step
-        button -- so an existing step's current value must be passed through
-        explicitly by the caller, or it would silently reset to the default
-        (True) on every autosave-triggered rebuild of this step.
+        `conditions`, `alt_key` and `enabled` aren't on the form, so callers
+        pass the existing step's values through.
 
-        `original_key` (the key the step being *replaced* already had;
-        ignored when is_new_step) resolves what a blank Key field means,
-        since the Entry shows the same blank text for both "not yet
-        assigned" (None) and "a deliberate sleep step" (""). A brand new
-        step (is_new_step, e.g. Add Step) left blank means "not yet
-        assigned" (None). An *existing* step left blank means: still
-        unassigned if it already was (original_key is None) -- editing other
-        fields shouldn't accidentally turn an unassigned step into a sleep
-        step -- otherwise a deliberate sleep step (""), preserving the
-        documented "clear Key, navigate away" conversion for a step that had
-        a real key before."""
+        A blank Key is ambiguous (None = unassigned, "" = sleep step): for a
+        new step it means None; for an existing step it stays None if it was
+        None, otherwise becomes "" (clearing a key turns the step into a
+        sleep)."""
         values = {}
         bad_labels = []
         for var_attr, entry_attr, parser, allow_blank, key, label in _NUMERIC_FIELDS:
@@ -775,7 +748,7 @@ class StepEditorMixin:
         if key_text:
             key = key_text
         elif is_new_step:
-            key = None   # a brand new step (Add Step) with no Key typed -- not yet assigned
+            key = None   # a new step with no Key: not yet assigned
         else:
             key = original_key if original_key is None else ""
         step = Step(
@@ -791,96 +764,63 @@ class StepEditorMixin:
             enabled=enabled,
         )
         if conditions is not None:
-            # The form has no fields of its own for conditions -- an existing
-            # step's own conditions must be carried over explicitly, or they'd
-            # silently be wiped out by this fresh Step (whose conditions default
-            # to an empty list).
             step.conditions = conditions
         return step
 
-    def _discard_selected_step_edits(self):
-        """If a tree row is currently selected, Add Step/Add Sleep must not
-        silently read whatever _on_select_step loaded into the form as if it
-        were a fresh step -- that's how "Add Step" used to end up cloning
-        whatever's highlighted. Edits to the selected step are flushed (saved)
-        onto that step first, so the form then matches it and is reset; only
-        an edit that couldn't be applied (invalid) is left in the form, carried
-        into the new step rather than discarded. No-op entirely if nothing is selected, so typing
-        values and clicking Add Step repeatedly to add several
-        similarly-timed steps still works. (Conditions have no staged form
-        state to discard here -- they live directly on Step objects, and
-        clearing the selection below already blanks the condition editor via
-        the normal _on_select_step path.)"""
-        if not self.tree.selection():
-            return
-        # Apply (and save) any still-debounced edit onto the selected step/
-        # condition first, so it lands there rather than in the new step.
-        self._flush_pending_autosave()
-        # Clearing the selection fires <<TreeviewSelect>> like any other selection
-        # change, which would otherwise make _on_select_step auto-commit the form
-        # onto the step being navigated away from (an invalid edit left in the form
-        # is meant to carry into the new step, not be written back onto the old one).
-        #
-        # The event is delivered asynchronously (after this method returns), so a
-        # flag set and cleared around selection_remove() can't suppress it.
-        # Instead, forget which step the form was loaded from: the deferred
-        # _on_select_step's auto-commit resolves its target through
-        # _selected_step_ref, and with that None there's nothing to commit onto.
-        self.tree.selection_remove(*self.tree.selection())
-        form_untouched = self._core_step_form_snapshot() == self._selected_step_core_snapshot
-        self._selected_step_ref = None
-        if form_untouched:
-            self._reset_step_core_fields()
-
     def _add_step(self):
-        scope = self._current_group_scope()
-        self._discard_selected_step_edits()
-        # No original_key -- this is a brand new step, so a blank Key field means
-        # "not yet assigned" (None, skipped at runtime), never a sleep step. Use
-        # Add Sleep for a deliberate keyless pause.
-        step = self._read_step_form()
-        if step is None:
-            return
-        self._steps_list_for(scope).append(step)
-        self._refresh_steps_tree()
-        self._autosave()
+        self._insert_new_step(Step(**self._NEW_STEP_DEFAULTS))
 
     def _add_sleep_step(self):
-        """A sleep step has no key -- it's just a pause of delay_ms (+/- jitter_ms)
-        with nothing pressed, for a deliberate wait that isn't tied to any skill.
-        Reuses the same form fields as Add Step; whatever's in Key is ignored."""
+        """A sleep step (key "") presses nothing; it just waits delay_ms +/- jitter_ms."""
+        self._insert_new_step(Step(**dict(self._NEW_STEP_DEFAULTS, key="", name="Sleep", delay_ms=500)))
+
+    # Same values _reset_step_core_fields shows. key=None = not yet assigned
+    # (skipped at runtime).
+    _NEW_STEP_DEFAULTS = dict(key=None, name="Skill", delay_ms=20, jitter_ms=10, hold_ms=30,
+                              hold_jitter_ms=10, repeat_count=1)
+
+    def _insert_new_step(self, step):
+        """Inserts `step` after the selected step (else at the end of the
+        Section Gate in scope or the rotation), selects it and focuses its
+        Name field. Never reads the form, which only edits the selected step."""
+        # Save any debounced edit onto the currently selected step first.
+        self._flush_pending_autosave()
         scope = self._current_group_scope()
-        self._discard_selected_step_edits()
-        step = self._read_step_form()
-        if step is None:
-            return
-        step.key = ""
-        self._steps_list_for(scope).append(step)
+        target_list = self._steps_list_for(scope)
+        insert_at = len(target_list)
+        selection = self.tree.selection()
+        if len(selection) == 1:
+            parsed = self._parse_tree_iid(selection[0])
+            if parsed is not None and parsed[0] == scope and parsed[1] is not None:
+                insert_at = parsed[1] + 1
+        target_list.insert(insert_at, step)
         self._refresh_steps_tree()
+        iid = self._location_iid(scope, insert_at)
+        self.tree.selection_set(iid)
+        self.tree.see(iid)
         self._autosave()
 
+        def focus_name():
+            # Deferred past the <<TreeviewSelect>> that shows the form for the new step.
+            entry = getattr(self, "step_name_entry", None)
+            if entry is not None and entry.winfo_exists():
+                entry.focus_set()
+                entry.select_range(0, "end")
+        self.after(50, focus_name)
+
     def _on_copy_clicked(self):
-        """Copies every currently-selected step (group header and
-        condition-only selections are ignored -- neither is independently
-        copy/pasteable) to an in-memory clipboard that lives on the App
-        itself, so it survives switching to a different rotation -- that's
-        what makes pasting into a different rotation than the one you
-        copied from work. A selection spanning multiple groups (or a mix of
-        top-level and nested steps) is copied in top-to-bottom tree order,
-        not selection order."""
-        # editing_steps' order/indices are unaffected by _apply_pending_step_edits
-        # below (it patches one row's tree label in place, see _update_step_row --
-        # it doesn't touch editing_steps' structure or the tree's selection), so
-        # reading the selection now and using it after is safe either way.
+        """Copies the selected step rows, in tree order, to a clipboard on the
+        App so they can be pasted into another rotation. Gate and condition
+        rows are ignored."""
+        # Safe to read the selection before _apply_pending_step_edits: it
+        # doesn't change editing_steps' structure or the selection.
         selection = self.tree.selection()
         selected_locations = {(g, s) for g, s, c, _sc in (self._parse_tree_iid(iid) for iid in selection)
                                if s is not None and c is None} if selection else set()
-        # (the generator above never yields None -- selection is only ever real iids)
         if not selected_locations:
             messagebox.showinfo("No step selected", "Select at least one step to copy.")
             return
-        # Applied here (like Paste/Move/drag-drop already do) so Copy can't
-        # silently copy stale, pre-edit data if the form has an untouched change.
+        # So a pending form edit is included in the copy.
         if not self._apply_pending_step_edits():
             return
         ordered = [loc for loc in self._all_step_locations_in_order() if loc in selected_locations]
@@ -896,11 +836,9 @@ class StepEditorMixin:
             return
         group_path, step_idx = (parsed[0], parsed[1]) if parsed is not None else ((), None)
         target_list = self._steps_list_for(group_path)
-        # step_idx is None when nothing (or a group's own header row) is selected --
-        # both mean "append to the end of whichever list is in scope" instead of
-        # "insert right after a specific step," exactly like Add Step's own default.
+        # No step selected (nothing, or a gate header): append to that list's end.
         insert_at = step_idx + 1 if step_idx is not None else len(target_list)
-        pasted = copy.deepcopy(self._step_clipboard)  # independent objects each time, so repeated pastes don't share state
+        pasted = copy.deepcopy(self._step_clipboard)  # fresh objects for each paste
         target_list[insert_at:insert_at] = pasted
         self._refresh_steps_tree()
         self.tree.selection_set(*(self._location_iid(group_path, insert_at + offset) for offset in range(len(pasted))))
@@ -916,27 +854,16 @@ class StepEditorMixin:
             return
 
         def under_removed_group(path) -> bool:
-            """True if `path` (a step's/condition's own containing-list path,
-            or -- for a nested group -- that group's own path) sits at or
-            inside some OTHER group that's also being removed, at any
-            distance -- covers both "this group's own parent is also being
-            removed" and "this step is nested several groups deep inside a
-            removed ancestor.\""""
+            """True if `path` is at or inside a group being removed."""
             return any(len(gp) <= len(path) and path[:len(gp)] == gp for gp in group_removals)
 
-        # A removed group whose own parent is also being removed is implied by
-        # removing that parent -- drop it so it isn't double-counted/deleted.
+        # Skip groups, steps and conditions whose ancestor is already being removed.
         group_removals = {gp for gp in group_removals if not under_removed_group(gp[:-1])}
-        # Conditions/steps whose owner is itself also being fully removed
-        # (directly, or via any ancestor group) are skipped -- removing the
-        # owner already takes care of them.
         step_removals = {(gp, s) for gp, s, c, _sc in parsed_list
                           if s is not None and c is None and not under_removed_group(gp)}
 
-        # A top-level entry in step.conditions (c is not None, sc is None) is
-        # EITHER a plain Condition's own row OR a SkillConditionGroup's own
-        # header row -- split those two out, since removing a group with
-        # children still inside it needs its own confirmation prompt.
+        # Condition Group headers are split out because removing a non-empty
+        # one needs confirmation.
         skill_group_removals = {
             (gp, s, c) for gp, s, c, sc in parsed_list
             if c is not None and sc is None and (gp, s) not in step_removals and not under_removed_group(gp)
@@ -947,18 +874,12 @@ class StepEditorMixin:
         condition_removals = [(gp, s, c) for gp, s, c, sc in parsed_list
                                if c is not None and sc is None and (gp, s) not in step_removals
                                and not under_removed_group(gp) and (gp, s, c) not in skill_group_removals]
-        # A condition nested inside a SkillConditionGroup that's ITSELF also
-        # being removed is skipped -- removing the group already takes care
-        # of it.
         nested_condition_removals = [(gp, s, c, sc) for gp, s, c, sc in parsed_list
                                       if sc is not None and (gp, s) not in step_removals
                                       and not under_removed_group(gp) and (gp, s, c) not in skill_group_removals]
 
-        # Nested removals first -- each is addressed by an index into the
-        # OWNING STEP's own .conditions (to find its SkillConditionGroup)
-        # that must still be accurate; the top-level splicing below (which
-        # can shift those indices) must not happen until every nested lookup
-        # has already used them.
+        # Nested removals first: they look up their group by cond_idx, which
+        # the top-level deletions below would shift.
         nested_by_owner = {}
         for gp, s, c, sc in nested_condition_removals:
             nested_by_owner.setdefault((gp, s, c), []).append(sc)
@@ -977,13 +898,9 @@ class StepEditorMixin:
             for c in sorted(cond_indices, reverse=True):
                 del owning_conditions[c]
 
-        # Every surviving group/step removal is bucketed by its containing
-        # list's own path, then each bucket's indices are deleted in
-        # descending order. Every bucket's path is resolved to its actual list
-        # object BEFORE any deletion: paths are index-based, so deleting from
-        # an outer list first (say editing_steps[0]) would shift what an inner
-        # bucket's path like (2,) points at -- deleting from the wrong group,
-        # or raising IndexError halfway through with the model half-mutated.
+        # Resolve every bucket's path to its list BEFORE deleting anything:
+        # deleting from an outer list shifts the index paths of inner ones.
+        # Each list's indices are then deleted in descending order.
         removals_by_list = {}
         for gp in group_removals:
             removals_by_list.setdefault(gp[:-1], set()).add(gp[-1])
@@ -999,28 +916,21 @@ class StepEditorMixin:
         self._autosave()
 
     def _confirm_skill_group_removal(self, skill_group_removals) -> bool:
-        """True if it's fine to proceed removing `skill_group_removals` (a
-        set of (group_path, step_idx, cond_idx) locations, each a
-        SkillConditionGroup's own header row) -- either there are none, none
-        of them have any child conditions, or the user just confirmed taking
-        those conditions down along with their group(s)."""
+        """True to proceed removing these Condition Groups: none contain
+        conditions, or the user confirmed."""
         if not skill_group_removals:
             return True
         total_nested = sum(len(self._skill_group_at(gp, s, c).conditions) for gp, s, c in skill_group_removals)
         if not total_nested:
             return True
         return messagebox.askyesno(
-            "Remove Skill Condition Group",
-            f"Remove {len(skill_group_removals)} skill condition group(s) and the {total_nested} "
+            "Remove Condition Group",
+            f"Remove {len(skill_group_removals)} condition group(s) and the {total_nested} "
             f"condition(s) inside them?", danger=True)
 
     def _confirm_group_removal(self, group_removals) -> bool:
-        """True if it's fine to proceed removing `group_removals` (a set of
-        group_path tuples, each a rotation-level ConditionGroup -- shown to
-        the user as a "Rotation Condition") -- either there are none, none
-        of them have any nested steps at any depth, or the user just
-        confirmed taking those steps (and any nested rotation conditions)
-        down along with their group(s)."""
+        """True to proceed removing these Section Gates: none contain steps at
+        any depth, or the user confirmed."""
         if not group_removals:
             return True
         total_nested_steps = sum(
@@ -1028,9 +938,9 @@ class StepEditorMixin:
         if not total_nested_steps:
             return True
         return messagebox.askyesno(
-            "Remove Rotation Condition",
-            f"Remove {len(group_removals)} rotation condition(s) and the {total_nested_steps} "
-            f"step(s) nested inside them (including any nested rotation conditions)?", danger=True)
+            "Remove Section Gate",
+            f"Remove {len(group_removals)} section gate(s) and the {total_nested_steps} "
+            f"step(s) nested inside them (including any nested section gates)?", danger=True)
 
     def _move_step_up(self):
         self._move_selected(-1)
@@ -1039,20 +949,15 @@ class StepEditorMixin:
         self._move_selected(1)
 
     def _move_selected(self, direction: int):
-        """Moves the selected row `direction` (-1 = up, 1 = down) within
-        whichever list it belongs to: a condition moves within its own
-        step's conditions; a step (top-level or nested) moves within its
-        own owning list; a group header moves within the top-level list,
-        exactly like a top-level step does."""
+        """Moves the selected row up (-1) or down (1) within the list that
+        contains it (a gate header moves within its parent list)."""
         selection = self.tree.selection()
         if not selection:
             return
         parsed = self._parse_tree_iid(selection[0])
         if parsed is None:
             return
-        # Apply whatever's pending in the step form first so moving the step
-        # doesn't silently discard an edit the autosave trace hasn't caught yet
-        # (e.g. a field whose value is currently invalid mid-edit).
+        # Apply pending form edits first so moving doesn't discard them.
         if not self._apply_pending_step_edits():
             return
         group_path, step_idx, cond_idx, subcond_idx = parsed
@@ -1063,8 +968,6 @@ class StepEditorMixin:
         elif step_idx is not None:
             items, idx = self._steps_list_for(group_path), step_idx
         else:
-            # A group header row moves within its own PARENT list -- top-level
-            # for a top-level group, or one nesting level up for a nested one.
             items, idx = self._steps_list_for(group_path[:-1]), group_path[-1]
         new_idx = idx + direction
         if not (0 <= new_idx < len(items)):

@@ -1,6 +1,4 @@
-"""Monitor-aware window sizing, shared by every top-level window in the app
-(previously private to App -- see git history) so a new Toplevel doesn't
-have to hardcode a pixel geometry or re-derive multi-monitor handling."""
+"""Monitor-aware window sizing and screen bounds for the app's windows."""
 import ctypes
 import sys
 from ctypes import wintypes
@@ -16,7 +14,7 @@ class _MonitorInfo(ctypes.Structure):
 
 
 def monitor_work_area(hwnd):
-    """(width, height) of monitor_work_rect(hwnd), or None -- see there."""
+    """(width, height) of monitor_work_rect(hwnd), or None."""
     rect = monitor_work_rect(hwnd)
     if rect is None:
         return None
@@ -25,16 +23,9 @@ def monitor_work_area(hwnd):
 
 
 def monitor_work_rect(hwnd):
-    """The usable desktop area, in pixels, of whichever monitor `hwnd` is
-    currently on -- excludes the taskbar, unlike winfo_screenwidth()/
-    winfo_screenheight(), which report that monitor's full native
-    resolution. On a smaller display the taskbar strip is a much bigger
-    fraction of the screen, so a window sized right up to the raw
-    resolution can end up with its bottom edge rendered behind the taskbar.
-    Also correctly follows whichever monitor the window is actually on in a
-    multi-monitor setup, rather than always assuming the primary display.
-    Returns None on non-Windows, or if anything about the Win32 call fails,
-    so callers can fall back to winfo_screenwidth()/winfo_screenheight()."""
+    """(left, top, right, bottom) work area of the monitor `hwnd` is on:
+    excludes the taskbar, unlike winfo_screenwidth()/height(), and follows
+    the window's actual monitor. None on non-Windows or on failure."""
     if sys.platform != "win32":
         return None
     try:
@@ -56,18 +47,10 @@ def monitor_work_rect(hwnd):
 
 
 def virtual_screen_bounds():
-    """(left, top, width, height) of the FULL virtual desktop -- the union
-    of every connected monitor's bounds, not just the primary one's own
-    resolution the way winfo_screenwidth()/winfo_screenheight() report.
-    `left`/`top` can be negative (a monitor positioned above/left of the
-    primary one) -- verified empirically that Tk's geometry() on Windows
-    honors a negative offset as a literal virtual-screen coordinate, not
-    X11's traditional "distance from the opposite edge" meaning. Used by
-    poe2bot/gui/overlays.py's capture overlays so calibration isn't limited
-    to the primary monitor. Returns None on non-Windows, or if anything
-    about the Win32 call fails, so callers can fall back to a primary-
-    monitor-only geometry (winfo_screenwidth()/winfo_screenheight() at
-    +0+0)."""
+    """(left, top, width, height) of the whole virtual desktop (all
+    monitors). left/top can be negative; Tk's geometry() on Windows treats a
+    negative offset as a literal virtual-screen coordinate. None on
+    non-Windows or on failure (fall back to the primary monitor at +0+0)."""
     if sys.platform != "win32":
         return None
     try:
@@ -92,15 +75,9 @@ _FALLBACK_FRAME_BORDER = 8   # left/right/bottom border, likewise
 
 
 def size_window_to_contents(window, *, min_width: int = 0, min_height: int = 0) -> None:
-    """Open `window` large enough to show its current contents without the
-    user having to resize on every launch, clamped to its monitor's usable
-    work area so it never opens larger than what's actually visible.
-    `min_width`/`min_height` set a floor (e.g. a window that starts with
-    little/no content yet, like the Activity window before any pane
-    exists) -- 0 means no floor beyond the natural requested size.
-
-    Deliberately not paired with minsize()/maxsize(), so the window stays
-    freely click-and-drag resizable (larger or smaller) afterward."""
+    """Sizes `window` to fit its contents (at least min_width x min_height),
+    clamped to its monitor's work area. Sets no minsize/maxsize, so the user
+    can still resize it freely."""
     window.update_idletasks()
     work_rect = monitor_work_rect(window.winfo_id())
     work_left, work_top, work_right, work_bottom = work_rect or (

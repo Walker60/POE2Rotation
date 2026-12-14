@@ -1,15 +1,12 @@
-"""Everything about deciding whether a Condition/SkillConditionGroup/
-ConditionGroup currently matches: template loading/caching, screen capture,
-rescaling a calibrated point/region to the game window's current size/
-position, and the actual image/pixel/timer comparisons -- split out of
-executor.py (which now holds just the RotationRunner/RotationManager side
-of things) purely for navigability, since this half has no dependency on
-threading/rotation-execution state at all, only on a Condition/step's own
-fields."""
+"""Deciding whether a Condition/SkillConditionGroup/ConditionGroup matches:
+template loading/caching, screen capture, rescaling calibrated positions to
+the current game window, and the image/pixel/timer comparisons. Stateless
+apart from caches; execution state lives in executor.py."""
 import math
 import threading
 import time
-from typing import Optional, Union
+from dataclasses import dataclass
+from typing import Optional, Tuple, Union
 
 import cv2
 import mss
@@ -34,24 +31,21 @@ _thread_local = threading.local()
 
 _cached_game_window_rect = None
 _cached_game_window_rect_at = 0.0
-_GAME_WINDOW_SIZE_CACHE_S = 1.0  # avoid a Win32 EnumWindows call on every single poll of a tight loop
+_GAME_WINDOW_SIZE_CACHE_S = 1.0  # avoid a window lookup on every poll
 
 
 def _load_template_image(filename: str) -> Image.Image:
-    """Load and cache a calibration template as grayscale, so repeated ready-checks
-    never re-read/re-decode the PNG from disk or re-convert it to grayscale."""
+    """Load a template as grayscale, cached."""
     image = _template_image_cache.get(filename)
     if image is None:
         image = Image.open(templates.template_path(filename)).convert("L")
-        image.load()  # force-read pixel data now, so later use never touches the file again
+        image.load()  # read pixels now so the file isn't touched again
         _template_image_cache[filename] = image
     return image
 
 
 def _load_template_array(filename: str) -> np.ndarray:
-    """Same caching as _load_template_image, but as a numpy array for
-    cv2.matchTemplate -- used only by area-search matching, kept separate so
-    the far more common exact-mode path never pays for a numpy conversion."""
+    """Cached numpy copy for cv2.matchTemplate (area mode only)."""
     array = _template_array_cache.get(filename)
     if array is None:
         array = np.array(_load_template_image(filename))
@@ -60,14 +54,7 @@ def _load_template_array(filename: str) -> np.ndarray:
 
 
 def _load_template_image_resized(filename: str, target_size: tuple) -> Image.Image:
-    """_load_template_image(filename), resized to target_size if that
-    differs from the template's native size -- used when a condition's
-    calibrated region has been rescaled to a different screen (see
-    poe2bot/scaling.py) than the template was originally captured at, so
-    _image_matches_exact still compares two same-size images. Cached per
-    (filename, target_size) pair for the same reason _load_template_image
-    itself is cached -- resizing isn't free, and repeated polls at a
-    stable (unchanged) screen size need not pay for it more than once."""
+    """The template resized to target_size (for a rescaled region), cached per size."""
     base = _load_template_image(filename)
     if base.size == target_size:
         return base
@@ -80,8 +67,7 @@ def _load_template_image_resized(filename: str, target_size: tuple) -> Image.Ima
 
 
 def _load_template_array_resized(filename: str, target_size: tuple) -> np.ndarray:
-    """Same idea as _load_template_image_resized, but as a numpy array for
-    cv2.matchTemplate -- used only by area-search matching."""
+    """Numpy version of _load_template_image_resized (area mode only)."""
     base_image = _load_template_image(filename)
     if base_image.size == target_size:
         return _load_template_array(filename)
@@ -94,12 +80,7 @@ def _load_template_array_resized(filename: str, target_size: tuple) -> np.ndarra
 
 
 def _current_game_window_rect():
-    """(left, top, width, height) of the configured game process's window
-    client area, cached for _GAME_WINDOW_SIZE_CACHE_S at a time -- match
-    checks that need this (see _rescaled_point/_rescaled_region) run far
-    more often than a window/monitor change could plausibly happen, so
-    this caps the cost of asking Windows to at most once a second instead
-    of once per poll."""
+    """The game window's client rect, cached for _GAME_WINDOW_SIZE_CACHE_S."""
     global _cached_game_window_rect, _cached_game_window_rect_at
     now = time.perf_counter()
     if now - _cached_game_window_rect_at >= _GAME_WINDOW_SIZE_CACHE_S:
@@ -109,12 +90,8 @@ def _current_game_window_rect():
 
 
 def _invalidate_game_window_size_cache():
-    """Forces the next _current_game_window_rect() call to do a fresh
-    lookup instead of trusting the cache -- called when the game regains
-    OS focus (see RotationRunner._wait_for_focus_or_stop), since that's
-    exactly when a resize/move that happened while the game was unfocused
-    (e.g. the user alt-tabbed away, resized or dragged it, and came back)
-    would otherwise take up to _GAME_WINDOW_SIZE_CACHE_S to be picked up."""
+    """Force a fresh window lookup. Called when the game regains focus, since
+    it may have been moved or resized while unfocused."""
     global _cached_game_window_rect_at
     _cached_game_window_rect_at = 0.0
 
@@ -128,20 +105,12 @@ def _calib_origin(calib_left: Optional[int], calib_top: Optional[int], current_l
 
 def _rescaled_point(pixel_pos, calib_width: Optional[int], calib_height: Optional[int],
                      calib_left: Optional[int] = None, calib_top: Optional[int] = None):
-    """pixel_pos rescaled from a (calib_width, calib_height) reference
-    screen to the game window's CURRENT client size, if there's actually a
-    reference recorded and a current size to rescale it to (see
-    poe2bot/scaling.py) -- otherwise pixel_pos unchanged, which also covers
-    the by-far-most-common case where the screen hasn't changed at all.
+    """pixel_pos moved to the game window's current client rect, or unchanged
+    if there is no calibration size or no window.
 
-    pixel_pos is stored in absolute virtual-desktop pixels (see
-    overlays.py), but poe2bot/scaling.py's anchor model only makes sense
-    relative to the client area it was calibrated against -- so this
-    subtracts off the calibration-time client origin (calib_left/
-    calib_top) before rescaling, then adds back the CURRENT client
-    origin afterward. For a condition calibrated before calib_left/
-    calib_top were recorded (None), the current origin stands in for the
-    old one, so the point is rescaled but never translated."""
+    pixel_pos is absolute, but anchoring works relative to the client area, so
+    this subtracts the calibration-time origin, rescales, then adds the current
+    origin. With no recorded origin the point is rescaled but not translated."""
     if pixel_pos is None or calib_width is None or calib_height is None:
         return pixel_pos
     current = _current_game_window_rect()
@@ -157,8 +126,7 @@ def _rescaled_point(pixel_pos, calib_width: Optional[int], calib_height: Optiona
 
 def _rescaled_region(region, calib_width: Optional[int], calib_height: Optional[int],
                       calib_left: Optional[int] = None, calib_top: Optional[int] = None):
-    """Same idea as _rescaled_point, for a (left, top, width, height)
-    region."""
+    """_rescaled_point for a (left, top, width, height) region."""
     if region is None or calib_width is None or calib_height is None:
         return region
     current = _current_game_window_rect()
@@ -174,9 +142,8 @@ def _rescaled_region(region, calib_width: Optional[int], calib_height: Optional[
 
 
 def _screen_capture():
-    """A thread-local mss capture instance. mss is not safe to share across
-    threads, and each RotationRunner polls readiness from its own dedicated
-    thread, so this caches one instance per thread rather than per process."""
+    """Thread-local mss instance: mss isn't thread-safe, and each RotationRunner
+    polls from its own thread."""
     sct = getattr(_thread_local, "sct", None)
     if sct is None:
         sct = mss.mss()
@@ -185,9 +152,8 @@ def _screen_capture():
 
 
 def _close_screen_capture():
-    """Release the current thread's mss capture resources, if any were ever
-    created. Called when a RotationRunner's thread finishes so GDI handles
-    don't accumulate across many start/stop cycles over a long session."""
+    """Close this thread's mss instance. Called when a runner thread ends so
+    GDI handles don't accumulate."""
     sct = getattr(_thread_local, "sct", None)
     if sct is not None:
         sct.close()
@@ -195,21 +161,9 @@ def _close_screen_capture():
 
 
 def capture_region(region) -> Image.Image:
-    """Screenshot exactly `region` (left, top, width, height) -- and only that
-    region -- in absolute virtual-desktop pixels. pyautogui/Pillow's own
-    screen grab always captures the *entire* screen on Windows and crops
-    afterward regardless of region size; mss captures just the requested
-    rectangle directly via BitBlt (X11's XGetImage on Linux -- no shelling
-    out to an external screenshot tool the way Pillow's own Linux
-    ImageGrab backend does), which is what actually matters for a check
-    that runs in a tight polling loop. No virtual-desktop-origin
-    correction needed here (contrast poe2bot/gui/calibration.py's old
-    pyautogui-based capture, before it switched to this same function) --
-    mss's own monitor dict already takes absolute coordinates directly,
-    multi-monitor included, with no separate "capture every screen" mode
-    to opt into. Public (no leading underscore): also used directly by
-    poe2bot/gui/calibration.py's calibration screenshots, not just this
-    module's own runtime match-checking."""
+    """Screenshot `region` (left, top, width, height) in absolute desktop pixels.
+    mss grabs just that rectangle (multi-monitor aware), unlike Pillow's full-screen
+    grab, which matters in a polling loop. Also used by calibration."""
     left, top, width, height = region
     monitor = {"left": left, "top": top, "width": width, "height": height}
     shot = _screen_capture().grab(monitor)
@@ -217,27 +171,17 @@ def capture_region(region) -> Image.Image:
 
 
 def _check_condition(condition: Condition, label: str, seconds_since_fired: Optional[float] = None) -> bool:
-    """True if `condition` currently matches -- for "image"/"pixel" that means
-    on screen; for "timer" it means at least `condition.timer_seconds` have
-    passed since the owning step's own last fire -- `seconds_since_fired` is
-    computed by the caller (RotationRunner, from its own _step_last_fired
-    tracking), since this function stays a plain stateless dispatcher.
+    """True if `condition` matches now. A timer matches once timer_seconds have
+    passed since the step last fired (`seconds_since_fired`, from the caller).
 
-    `condition.negate` inverts the result uniformly, applied last, regardless
-    of match_type or action or why the underlying check came out the way it
-    did (e.g. "block while this debuff icon is NOT present" is an image
-    condition with action="block", negate=True; an unconfigured negated
-    condition still ends up matching every time, since "unconfigured" itself
-    already reads as "doesn't match"). What a match *does* -- gate firing,
-    veto firing, or override hold/delay -- is entirely up to the caller,
-    based on condition.action (see _fire_gate_passes / _hold_override below);
-    this function only ever answers "does it match right now," never "what
-    should happen.\""""
+    `negate` is applied last, whatever the match type, so an unconfigured
+    negated condition always matches. What a match does depends on
+    condition.action and is decided by the caller."""
     if condition.match_type == "timer":
         if condition.timer_seconds is None or condition.timer_seconds <= 0:
-            matched = False  # unconfigured -- treated as "doesn't match", same as a missing template/pixel below
+            matched = False  # unconfigured = doesn't match
         elif seconds_since_fired is None:
-            matched = True  # never fired yet this run -- nothing to wait out, available immediately
+            matched = True  # not fired yet this run
         else:
             matched = seconds_since_fired >= condition.timer_seconds
     elif condition.match_type == "pixel":
@@ -253,54 +197,27 @@ def _check_condition(condition: Condition, label: str, seconds_since_fired: Opti
 
 
 def check_condition_now(condition: Condition) -> bool:
-    """Public entry point for a live "does this match right now" check
-    against a single Condition, with no owning step/RotationRunner context
-    needed -- used by the GUI's "Test Match" button (see
-    poe2bot/gui/calibration.py's CalibrationMixin._show_test_match_result)
-    to preview a pixel/image condition's current match without running the
-    whole rotation. Meaningless for match_type == "timer" -- there's no
-    "seconds since this step's last fire" to measure outside a running
-    rotation, so callers should check for that themselves and skip calling
-    this at all rather than getting a misleading always-"available" True."""
+    """Live match check for one Condition outside a running rotation (Test Match).
+    Don't call for timers: with no last-fire time they always report True."""
     return _check_condition(condition, "test match", seconds_since_fired=None)
 
 
 def check_group_now(group: SkillConditionGroup) -> bool:
-    """Public entry point for a live "does this whole group currently match"
-    check, no owning Step/RotationRunner context needed -- the group-level
-    counterpart to check_condition_now(), for the GUI's own Test Match
-    preview on a SkillConditionGroup as a whole. Same timer-mode caveat as
-    check_condition_now applies to any "timer" child (see its docstring)."""
+    """check_condition_now for a whole Condition Group (same timer caveat)."""
     return _group_matches(group, "test match", seconds_since_fired=None)
 
 
 def rescaled_pixel_pos(condition: Condition):
-    """Public accessor for _rescaled_point, using `condition`'s own
-    calib_width/calib_height/calib_left/calib_top -- for the GUI's Test
-    Match preview, so the live swatch it screenshots is the same point the
-    match check itself actually used, even when a resolution/aspect-ratio
-    change (or the window simply having moved) means that's no longer
-    condition.pixel_pos verbatim (see poe2bot/scaling.py)."""
+    """The condition's pixel_pos as rescaled for the current window, so Test
+    Match samples the same point the check uses."""
     return _rescaled_point(condition.pixel_pos, condition.calib_width, condition.calib_height,
                             condition.calib_left, condition.calib_top)
 
 
 def calibration_scale_note(condition: Condition) -> Optional[str]:
-    """A short human-readable note describing whether `condition`'s
-    region/pixel_pos is currently being rescaled from its calibration-time
-    screen size to a different one right now, or None if it isn't --
-    either because no reference size was recorded (a condition calibrated
-    before this existed), the game window can't be found, or the current
-    client rect matches the calibration-time one exactly. Used by the
-    GUI's Test Match preview so a match/no-match result after moving to a
-    new screen is visibly explained rather than looking identical to an
-    ordinary check.
-
-    Compares the full (left, top, width, height) rect, not just size --
-    a window that moved without resizing (e.g. dragged to another
-    monitor) still needs its calibrated point/region shifted to follow
-    it, so that case should be called out here too, not just an actual
-    resolution/aspect-ratio change."""
+    """A note for Test Match if the condition is being rescaled or repositioned
+    for the current window, else None (no calibration size, no window, or
+    unchanged). A move without a resize is reported too."""
     if condition.calib_width is None or condition.calib_height is None:
         return None
     current = _current_game_window_rect()
@@ -319,38 +236,19 @@ def calibration_scale_note(condition: Condition) -> Optional[str]:
 
 
 def _group_matches(group: SkillConditionGroup, label: str, seconds_since_fired: Optional[float]) -> bool:
-    """True if `group`'s combined result currently holds: every child
-    Condition must currently match if group.match_logic == "all", or at
-    least one must if "any" -- each child's own match (subject to its own
-    `negate`) computed exactly like a standalone Condition's, via
-    _check_condition; a child's own `action`/timeout_ms/hold_ms/delay_ms are
-    never consulted here (see SkillConditionGroup's own docstring). `label`
-    is passed straight through to _check_condition for logging, same as a
-    plain Condition's own label -- callers pass step.key or "step" (see
-    _fire_gate_passes/_hold_override), or "test match" for check_group_now's
-    standalone preview.
+    """True if all ("all") or any ("any") child conditions match, each with its
+    own negate. Children's action/timing fields are ignored.
 
-    An empty group.conditions is a deliberate vacuous-truth edge case, NOT
-    handled specially: all() of an empty iterable is True (an empty "all"
-    group always matches), any() of an empty iterable is False (an empty
-    "any" group never does) -- exactly Python's own built-in behavior, left
-    as-is intentionally rather than special-cased."""
+    Empty groups are deliberately not special-cased: an empty "all" always
+    matches and an empty "any" never does."""
     results = (_check_condition(c, label, seconds_since_fired) for c in group.conditions)
     return all(results) if group.match_logic == "all" else any(results)
 
 
 def _fire_gate_passes(step: Step, seconds_since_fired: Optional[float]) -> bool:
-    """True if step is currently allowed to fire: every "fire" entry in
-    step.conditions currently matches AND no "block" entry does -- the
-    AND+veto combination every step's conditions use together, generalized
-    from "condition" to "entry": an entry is now either a plain Condition
-    (matched via _check_condition directly) or a SkillConditionGroup
-    (matched via _group_matches, using the GROUP's own action -- a child
-    Condition's own action field is unused once nested in a group). "hold"
-    entries (plain or group) never affect this (see _hold_override).
-    Short-circuits on the first entry that already decides the answer, so a
-    later expensive check -- including every remaining child of a
-    still-unevaluated group -- is skipped once the outcome is known."""
+    """True if every "fire" entry matches and no "block" entry does. Entries are
+    Conditions or Condition Groups (a group's own action applies). "hold"
+    entries are ignored here. Stops at the first deciding entry."""
     for entry in step.conditions:
         if isinstance(entry, SkillConditionGroup):
             if entry.action not in ("fire", "block"):
@@ -370,38 +268,24 @@ def _fire_gate_passes(step: Step, seconds_since_fired: Optional[float]) -> bool:
 
 
 def _group_gate_passes(group: ConditionGroup) -> bool:
-    """Mirrors _fire_gate_passes but for a ConditionGroup's own single
-    condition: "fire" requires it to currently match for the group's nested
-    steps to run this pass, "block" vetoes running while it matches. Always
-    an instant, one-shot check -- unlike a step's own Fire condition, a
-    group's condition never polls/waits (timeout_ms is meaningless here;
-    validate_rotation never lets a group's condition use "hold" or
-    "timer")."""
+    """Section Gate check: "fire" runs the section's steps only while the
+    condition matches, "block" skips them while it matches. Instant, never
+    polls; validation forbids "hold" and timer gates."""
     matched = _check_condition(group.condition, "condition group")
     return (not matched) if group.condition.action == "block" else matched
 
 
 def _max_fire_timeout_ms(step: Step) -> int:
-    """The longest timeout_ms configured on any of step's "fire" entries (a
-    plain Condition or a SkillConditionGroup -- both expose timeout_ms the
-    same way, so no isinstance check is needed here; 0 if none have one) --
-    this is what RotationRunner._wait_for_fire_gate polls up to before
-    giving up on a pass; a plain instant check (today's ordinary Condition
-    behavior) is exactly the timeout_ms == 0 case."""
+    """Longest timeout_ms among the step's "fire" entries (0 = check once).
+    How long _wait_for_fire_gate polls before skipping the pass."""
     return max((entry.timeout_ms for entry in step.conditions
                 if entry.action == "fire" and entry.timeout_ms > 0), default=0)
 
 
 def _hold_override(step: Step, seconds_since_fired: Optional[float]) -> Optional[Union[Condition, SkillConditionGroup]]:
-    """The first currently-matching "hold" entry (a plain Condition or a
-    SkillConditionGroup) on `step`, or None if none match (or none are
-    configured) -- its hold_ms/delay_ms (whichever is set) replaces the
-    step's own for this fire, in _fire_step/_sleep_delay (see
-    _condition_override). First-in-list wins if more than one matches at
-    once, exactly as before, now across a mixed list -- a group counts as
-    "matching" when its OWN combined match_logic result over its children
-    currently holds (via _group_matches); a group's own hold_ms/delay_ms
-    then apply uniformly, never a child's."""
+    """The first matching "hold" entry (Condition or group), or None. Its
+    hold_ms/delay_ms replace the step's for this fire; for a group, the
+    group's own values apply, never a child's."""
     for entry in step.conditions:
         if entry.action != "hold":
             continue
@@ -414,14 +298,8 @@ def _hold_override(step: Step, seconds_since_fired: Optional[float]) -> Optional
 
 
 def _condition_override(hold_condition: Optional[Union[Condition, SkillConditionGroup]], attr: str) -> Optional[int]:
-    """getattr(hold_condition, attr) ("hold_ms" or "delay_ms") if a matching
-    "hold" entry (a plain Condition or a SkillConditionGroup) was found,
-    else None -- a value of None either way (no hold_condition, or its
-    override field itself unset) means "no override, use the step's own
-    value." Shared by _fire_step/_sleep_delay/_fire_repeats, which each need
-    this same lookup. SkillConditionGroup exposes hold_ms/delay_ms as plain
-    fields of its own, identically named to Condition's, so this generic
-    getattr() needs no isinstance branching at all."""
+    """hold_condition's `attr` ("hold_ms"/"delay_ms"), or None if there is no
+    hold entry. None means use the step's own value."""
     return getattr(hold_condition, attr) if hold_condition is not None else None
 
 
@@ -429,18 +307,8 @@ def _image_matches(template_filename, region, confidence: float, label: str,
                     search_mode: str = "exact", search_region=None,
                     calib_width: Optional[int] = None, calib_height: Optional[int] = None,
                     calib_left: Optional[int] = None, calib_top: Optional[int] = None) -> bool:
-    """Dispatches to the fast exact-region compare (default, unchanged) or, when
-    search_mode == "area", a sliding-window search over a larger calibrated
-    search_region. Shared by both a step's own cooldown check and any
-    image-match Condition.
-
-    `region`/`search_region` are rescaled from (calib_width, calib_height)
-    -- the screen size they were actually calibrated at, at whatever
-    position (calib_left, calib_top) the client area was in then -- to the
-    game window's current size/position first, if that's known and
-    actually different (see _rescaled_region/poe2bot/scaling.py); a no-op
-    in the ordinary case where the screen hasn't changed since
-    calibration."""
+    """Exact-region compare, or a sliding-window search of search_region when
+    search_mode == "area". Both regions are first rescaled to the current window."""
     if not template_filename:
         return False
     if not (isinstance(region, (tuple, list)) and len(region) == 4):
@@ -459,29 +327,18 @@ def _image_matches(template_filename, region, confidence: float, label: str,
 
 def _image_matches_exact(template_filename, region, confidence: float, label: str) -> bool:
     """True if a screenshot of exactly `region` currently matches the cached
-    `template_filename` (mean pixel difference).
+    template (see _image_score_exact)."""
+    score = _image_score_exact(template_filename, region, label)[0]
+    return score is not None and score >= confidence
 
-    Compares directly against the calibrated region instead of searching for
-    the template's position with OpenCV. Calibration already tells us precisely
-    where the icon is, so there's nothing to search for -- skipping the
-    sliding-window correlation search entirely is what actually makes this
-    fast, not just a lower confidence threshold. Trade-off: this assumes the
-    icon hasn't moved since calibration (e.g. the game window resizing or UI
-    scale changing) -- if it has, recalibrate (or switch to area-search mode,
-    see _image_matches_area) rather than expecting this to still find it
-    elsewhere in the region.
 
-    `confidence` (0-1, higher = stricter) is mapped onto an equivalent
-    max-allowed mean pixel difference so existing calibrated steps keep behaving
-    the same way without needing to be retuned for this simpler match: 0.9
-    (the default) allows a mean difference of about 10% of the 0-255 range.
+def _image_score_exact(template_filename, region, label: str):
+    """(score, screenshot) comparing `region` to the template, or (None, None)
+    on failure (logged). score = 1 - mean pixel difference / 255, on
+    Confidence's 0-1 scale (0.9 allows ~10% mean difference).
 
-    Broadly defensive: a rotation loaded from a hand-edited or stale JSON file
-    can reach here without ever passing through validate_rotation, so any
-    failure to read/match the template (missing file, corrupt PNG, a captured
-    region that no longer matches the template's size, etc.) is logged and
-    treated as not-ready rather than propagating out of the thread.
-    """
+    Catches everything: an unvalidated rotation file can reach here, and errors
+    must not escape the runner thread."""
     try:
         template = _load_template_image_resized(template_filename, (region[2], region[3]))
         screenshot = capture_region(region).convert("L")
@@ -489,39 +346,30 @@ def _image_matches_exact(template_filename, region, confidence: float, label: st
             log.error(
                 f"match check for '{label}': captured region {screenshot.size} doesn't "
                 f"match calibrated template {template.size} -- recalibrate this step")
-            return False
+            return None, None
         mean_diff = ImageStat.Stat(ImageChops.difference(screenshot, template)).mean[0]
-        max_allowed_diff = (1 - confidence) * 255
-        return mean_diff <= max_allowed_diff
+        return 1 - mean_diff / 255, screenshot
     except Exception as e:
         log.error(f"match check for '{label}' failed ({type(e).__name__}: {e}); treating as not matching")
-        return False
+        return None, None
 
 
 def _image_matches_area(template_filename, search_region, confidence: float, label: str,
                          template_size: Optional[tuple] = None) -> bool:
-    """True if `template_filename` is found anywhere within a screenshot of the
-    larger `search_region`, via OpenCV's cv2.matchTemplate -- used only when a
-    step/condition is calibrated in area-search mode. Unlike _image_matches_exact
-    this pays for an actual sliding-window correlation search, so it costs more
-    per check the larger search_region is; use it for icons that can visibly
-    shift position slightly (e.g. a UI panel that reflows), not as a default.
+    """True if the template is found anywhere within `search_region` (see
+    _image_score_area)."""
+    score = _image_score_area(template_filename, search_region, label, template_size)[0]
+    return score is not None and score >= confidence
 
-    `template_size`, when given, resizes the template to that (width,
-    height) before searching -- the icon's own calibrated size rescaled to
-    the current screen (see _image_matches's `region[2:]`), since a
-    resolution/aspect-ratio change means the icon itself now renders at a
-    different size, not just a different position.
 
-    TM_CCOEFF_NORMED is used because it's mean-normalized (robust to minor
-    brightness shifts between calibration time and runtime) and its best-match
-    score is bounded to roughly -1..1 (1 = perfect correlation), so the existing
-    0-1 "confidence, higher = stricter" meaning maps directly onto it: a match is
-    found if the best correlation anywhere in the search region is >= confidence.
-    This is a different distance metric than _image_matches_exact's mean pixel
-    difference, so a confidence value tuned for exact mode is only a starting
-    point after switching a step to area mode -- expect to retune it.
-    """
+def _image_score_area(template_filename, search_region, label: str, template_size: Optional[tuple] = None):
+    """(score, best_offset, screenshot) from searching `search_region` for the
+    template, or (None, None, None) on failure (logged). best_offset is relative
+    to the area's top-left; template_size, if given, resizes the template first.
+
+    TM_CCOEFF_NORMED tolerates small brightness shifts and tops out at 1, so it
+    maps onto Confidence directly, but a value tuned for exact mode won't
+    transfer exactly."""
     try:
         template_array = (_load_template_array_resized(template_filename, tuple(template_size))
                            if template_size else _load_template_array(template_filename))
@@ -531,43 +379,88 @@ def _image_matches_area(template_filename, search_region, confidence: float, lab
             log.error(
                 f"match check for '{label}': search area {screenshot.size} is smaller than "
                 f"calibrated template {(template_w, template_h)} -- recalibrate this step")
-            return False
-        screenshot_array = np.array(screenshot)
-        result = cv2.matchTemplate(screenshot_array, template_array, cv2.TM_CCOEFF_NORMED)
-        _, max_val, _, _ = cv2.minMaxLoc(result)
-        return max_val >= confidence
+            return None, None, None
+        result = cv2.matchTemplate(np.array(screenshot), template_array, cv2.TM_CCOEFF_NORMED)
+        _, max_val, _, max_loc = cv2.minMaxLoc(result)
+        return float(max_val), max_loc, screenshot
     except Exception as e:
         log.error(f"area match check for '{label}' failed ({type(e).__name__}: {e}); treating as not matching")
-        return False
+        return None, None, None
 
 
 def _pixel_matches(pixel_pos, pixel_color, confidence: float, label: str,
                     calib_width: Optional[int] = None, calib_height: Optional[int] = None,
                     calib_left: Optional[int] = None, calib_top: Optional[int] = None) -> bool:
-    """True if the current color at `pixel_pos` is within tolerance of the
-    expected `pixel_color` -- shared by both a step's own cooldown check and
-    any pixel-match Condition. Much cheaper than image matching (a single 1x1
-    capture, no template file, no per-pixel convolution) for the common case
-    where readiness shows as a stable color (a border, a glow, a swatch)
-    rather than needing a whole icon comparison.
+    """True if the color at `pixel_pos` is within tolerance of `pixel_color`
+    (see _pixel_score)."""
+    score = _pixel_score(pixel_pos, pixel_color, label, calib_width, calib_height, calib_left, calib_top)[0]
+    return score is not None and score >= confidence
 
-    `confidence` uses the same 0-1, higher-is-stricter meaning as image
-    matching, mapped onto an equivalent max-allowed Euclidean RGB distance
-    (0.9 default allows roughly 10% of the largest possible color distance).
 
-    `pixel_pos` is rescaled from (calib_width, calib_height) at
-    (calib_left, calib_top) to the game window's current size/position
-    first, same as _image_matches -- see _rescaled_point/poe2bot/scaling.py.
-    """
+def _pixel_score(pixel_pos, pixel_color, label: str,
+                 calib_width: Optional[int] = None, calib_height: Optional[int] = None,
+                 calib_left: Optional[int] = None, calib_top: Optional[int] = None):
+    """(score, live_color) for the rescaled pixel vs `pixel_color`, or (None, None)
+    if unconfigured or on failure (logged). score = 1 - RGB distance / max
+    distance, on Confidence's 0-1 scale."""
     if not pixel_pos or not pixel_color:
-        return False
+        return None, None
     try:
         x, y = _rescaled_point(pixel_pos, calib_width, calib_height, calib_left, calib_top)
         monitor = {"left": x, "top": y, "width": 1, "height": 1}
         current = tuple(_screen_capture().grab(monitor).rgb)
         distance = math.sqrt(sum((a - b) ** 2 for a, b in zip(current, pixel_color)))
-        max_allowed_distance = (1 - confidence) * _MAX_COLOR_DISTANCE
-        return distance <= max_allowed_distance
+        return 1 - distance / _MAX_COLOR_DISTANCE, current
     except Exception as e:
         log.error(f"pixel match check for '{label}' failed ({type(e).__name__}: {e}); treating as not matching")
-        return False
+        return None, None
+
+
+@dataclass
+class MatchReport:
+    """What Test Match shows for one image/pixel condition. `score` is 0-1 (None
+    = not measured, see `problem`); `matched` includes Negate. `screenshot` is
+    the compared grayscale capture, `found_box` the best (x, y, w, h) in area
+    mode, `live_color` the pixel read."""
+    matched: bool
+    score: Optional[float]
+    threshold: float
+    raw_matched: bool = False
+    screenshot: Optional[Image.Image] = None
+    found_box: Optional[Tuple[int, int, int, int]] = None
+    live_color: Optional[tuple] = None
+    problem: Optional[str] = None
+
+
+def measure_condition_now(condition: Condition) -> MatchReport:
+    """Measure an image/pixel condition now for Test Match, with score and
+    capture. Not for timers."""
+    label = "test match"
+    score = screenshot = found_box = live_color = None
+    problem = None
+    if condition.match_type == "pixel":
+        score, live_color = _pixel_score(condition.pixel_pos, condition.pixel_color, label,
+                                         condition.calib_width, condition.calib_height,
+                                         condition.calib_left, condition.calib_top)
+    elif not condition.template or not (isinstance(condition.region, (tuple, list)) and len(condition.region) == 4):
+        problem = "This condition hasn't been captured yet."
+    else:
+        region = _rescaled_region(condition.region, condition.calib_width, condition.calib_height,
+                                  condition.calib_left, condition.calib_top)
+        if condition.search_mode == "area":
+            if not (isinstance(condition.search_region, tuple) and len(condition.search_region) == 4):
+                problem = "Search area mode is on, but no search area is set."
+            else:
+                search_region = _rescaled_region(condition.search_region, condition.calib_width,
+                                                 condition.calib_height, condition.calib_left, condition.calib_top)
+                score, offset, screenshot = _image_score_area(condition.template, search_region, label, region[2:])
+                if offset is not None:
+                    found_box = (offset[0], offset[1], region[2], region[3])
+        else:
+            score, screenshot = _image_score_exact(condition.template, region, label)
+    if score is None and problem is None:
+        problem = "Couldn't measure this condition -- see the log for details."
+    raw = score is not None and score >= condition.confidence
+    return MatchReport(matched=(not raw) if condition.negate else raw, score=score,
+                       threshold=condition.confidence, raw_matched=raw, screenshot=screenshot,
+                       found_box=found_box, live_color=live_color, problem=problem)

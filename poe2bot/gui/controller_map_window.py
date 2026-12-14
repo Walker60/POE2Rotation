@@ -7,30 +7,15 @@ from poe2bot.gui.controller_layouts import CONTROLLER_LAYOUTS, CONTROLLER_TYPE_L
 
 
 class ControllerMapWindow(tk.Toplevel):
-    """Lets the user pick a controller button by clicking its on-screen
-    label instead of physically pressing it -- currently the only reliable
-    way to bind a Steam Deck's own built-in controls (they're normally
-    owned by Steam Input and never reach evdev unless poe2bot itself is
-    launched through Steam; see README's Steam Deck section), and a handy
-    shortcut on Windows too when the real controller isn't within reach.
+    """Modal picker: choose a controller button by clicking its label
+    instead of pressing it. This is the reliable way to bind a Steam Deck's
+    built-in controls, which Steam Input keeps from evdev unless poe2bot is
+    launched through Steam.
 
-    Shows whichever layout/labels match Settings > Controller Type (see
-    poe2bot/gui/controller_layouts.py), but every button still encodes the
-    same "controller:<name>" value controller.py's virtual Xbox 360 pad
-    understands -- Xbox and Steam Deck differ here only in what each button
-    is CALLED, never in which sixteen buttons exist. `on_select` is called
-    with the encoded value the moment any button is clicked, and the window
-    closes itself immediately after -- there's nothing else to configure
-    here, unlike a capture flow there's no "waiting for input" state to
-    show. Used both by the step editor's own Map Controller Button (a
-    step's Key field) and by each rotation-level hotkey/cancel/reset/pause
-    row's "Map..." button (poe2bot/gui/hotkeys_ui.py) -- callers who
-    disabled other UI before opening this (the hotkeys rows do, to keep a
-    physical Bind... and this mutually exclusive-looking; the step editor
-    doesn't need to) pass `on_close`, called when the window goes away for
-    ANY reason -- a pick (after `on_select`) or Cancel/the window's own
-    close button alike -- so that re-enabling isn't skipped just because
-    the user backed out instead of picking something.
+    Labels follow Settings > Controller Type (see controller_layouts.py).
+    Clicking calls on_select("controller:<name>") and closes the window.
+    `on_close` runs whenever the window closes, picked or cancelled, so
+    callers can re-enable UI they disabled.
     """
 
     def __init__(self, master, controller_type: str, on_select, on_close=None):
@@ -60,9 +45,7 @@ class ControllerMapWindow(tk.Toplevel):
 
         ttk.Button(container, text="Cancel", command=self._cancel).pack(pady=(10, 0))
         geometry.size_window_to_contents(self)
-        # Modal -- this is a one-shot picker, not a window meant to sit open
-        # alongside the rest of the editor the way Settings/Activity/Hotkey
-        # Map do.
+        # Modal: a one-shot picker, unlike Settings/Activity/Hotkey Map.
         self.transient(master)
         self.protocol("WM_DELETE_WINDOW", self._cancel)
         self.grab_set()

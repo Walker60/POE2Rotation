@@ -5,15 +5,11 @@ from poe2bot.gui import dialogs as messagebox
 
 
 class ControllerDriverMixin:
-    """The Settings window's Windows-only "Install ViGEmBus Driver..."
-    button -- see controller.install_vigembus's docstring for why the
-    packaged Windows build needs this at all (unlike a from-source run,
-    where `pip install -r requirements.txt` already does it automatically).
-    Same "Settings button -> background thread -> status_queue -> result
-    dialog" shape as UpdaterMixin (poe2bot/gui/updater_ui.py), deliberately
-    modeled after it."""
+    """Settings' Windows-only "Install ViGEmBus Driver..." button, needed by
+    the packaged build (see controller.install_vigembus). Same worker thread
+    and status_queue flow as UpdaterMixin."""
 
-    _vigembus_busy = False  # see UpdaterMixin._update_busy -- same reopen-Settings problem
+    _vigembus_busy = False  # survives Settings being reopened, like UpdaterMixin._update_busy
 
     def _on_install_vigembus_clicked(self):
         if self._vigembus_busy:

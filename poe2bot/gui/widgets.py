@@ -9,37 +9,21 @@ _EXPANDED_MARK = "▾"   # v
 
 
 def make_scrollable_area(parent, *, horizontal: bool = False, padding: int = 0):
-    """Wraps a Canvas + Scrollbar(s) around a fresh body frame the caller
-    packs its own content into -- the standard Tk way to make an arbitrary
-    stack of widgets scrollable, since ttk has no native scrollable frame.
-    Returns (canvas, body): body is what callers pack their content into;
-    canvas is returned too, since a caller may need it for its own sizing
-    (e.g. SettingsWindow auto-sizing itself to its content).
+    """Scrollable frame (ttk has none): returns (canvas, body), where body is
+    the frame to pack content into.
 
-    `horizontal`, if set, also adds a horizontal scrollbar and never shrinks
-    body below its own natural required width -- for a caller with rows
-    that can genuinely be wider than the window (e.g. the step editor's
-    Skill Steps columns on a narrow screen), so the excess is reachable via
-    horizontal scroll instead of being squeezed and clipped; otherwise body
-    is always stretched/shrunk to exactly the canvas's own width, like a
-    plain vertically-scrolling list. `padding`, if set, applies to body
-    itself (e.g. an outer content margin) rather than needing a second
-    nested Frame just for that.
-
-    Mouse-wheel scrolling is bound only while the pointer is actually over
-    the canvas (not for the whole window's lifetime), so scrolling over
-    some OTHER scrollable widget nested inside (a Treeview's own scrollbar,
-    the rotation list, ...) is never hijacked by this canvas -- covers both
-    Windows/macOS's <MouseWheel> and X11's <Button-4>/<Button-5> (Linux has
-    no <MouseWheel> event of its own)."""
+    With `horizontal`, adds a horizontal scrollbar and never shrinks body
+    below its natural width; otherwise body tracks the canvas width.
+    `padding` applies to body. The mouse wheel (<MouseWheel>, and
+    <Button-4>/<Button-5> on X11) is bound only while the pointer is over
+    the canvas."""
     container = ttk.Frame(parent)
     container.pack(fill="both", expand=True)
     canvas = tk.Canvas(container, highlightthickness=0, bd=0, bg=theme.PALETTE["bg"])
     vscroll = ttk.Scrollbar(container, orient="vertical", command=canvas.yview)
     canvas.configure(yscrollcommand=vscroll.set)
     if horizontal:
-        # Packed before the canvas (claiming its own strip of the cavity first)
-        # so it lands flush against the bottom edge instead of leaving a gap.
+        # Packed before the canvas so it sits flush against the bottom edge.
         hscroll = ttk.Scrollbar(container, orient="horizontal", command=canvas.xview)
         canvas.configure(xscrollcommand=hscroll.set)
         hscroll.pack(side="bottom", fill="x")
@@ -58,9 +42,8 @@ def make_scrollable_area(parent, *, horizontal: bool = False, padding: int = 0):
         canvas.itemconfigure(window_id, width=width)
     canvas.bind("<Configure>", _on_canvas_configure)
 
-    # bind_all stays active while the pointer is over widgets INSIDE the body
-    # too -- so without this check, wheeling over a nested Treeview (the steps
-    # list) scrolled both it and this whole area at once.
+    # bind_all also fires over nested widgets; skip ones that scroll
+    # themselves so both don't scroll at once.
     def _scrolls_itself(widget) -> bool:
         return isinstance(widget, (ttk.Treeview, tk.Listbox, tk.Text)) or (
             isinstance(widget, tk.Canvas) and widget is not canvas)
@@ -96,20 +79,12 @@ def make_scrollable_area(parent, *, horizontal: bool = False, padding: int = 0):
 
 
 class CollapsibleSection(ttk.Frame):
-    """A ttk.LabelFrame-like group whose body can be shown/hidden by
-    clicking its header. Pack/grid children into `.body`, exactly like
-    packing into a LabelFrame's own frame -- this is meant as a drop-in
-    replacement at call sites that used to do
-    `group = ttk.LabelFrame(parent, text=title); group.pack(...)` and then
-    packed children into `group` directly.
+    """LabelFrame-like group whose body is shown/hidden by clicking its
+    header. Put children in `.body`.
 
-    `subtitle_var`, if given, shows a muted summary next to the title,
-    visible even while collapsed (e.g. "Cooldown Check -- Image: 64x64"),
-    so collapsing a section doesn't hide *whether* it's configured.
-
-    `on_toggle(collapsed: bool)`, if given, fires only on a user click (not
-    on a programmatic set_collapsed call) -- used by callers that want to
-    remember collapse state themselves (e.g. per selected step).
+    `subtitle_var` shows a muted summary beside the title, visible while
+    collapsed. `on_toggle(collapsed)` fires only on user clicks, not on
+    set_collapsed().
     """
 
     def __init__(self, parent, title: str, *, padding=6, start_collapsed=False,
@@ -161,3 +136,51 @@ class CollapsibleSection(ttk.Frame):
         else:
             self._indicator_var.set(_EXPANDED_MARK)
             self.body.pack(fill="x")
+
+
+class Tooltip:
+    """Hover popup showing `text` after a short delay over `widget`."""
+
+    _DELAY_MS = 450
+    _WRAP = 360
+
+    def __init__(self, widget, text: str):
+        self._widget = widget
+        self.text = text
+        self._after_id = None
+        self._popup = None
+        widget.bind("<Enter>", self._schedule, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+        widget.bind("<ButtonPress>", self._hide, add="+")
+
+    def _schedule(self, _event=None):
+        self._cancel()
+        self._after_id = self._widget.after(self._DELAY_MS, self._show)
+
+    def _cancel(self):
+        if self._after_id is not None:
+            self._widget.after_cancel(self._after_id)
+            self._after_id = None
+
+    def _show(self):
+        self._after_id = None
+        if self._popup is not None or not self.text or not self._widget.winfo_viewable():
+            return
+        popup = tk.Toplevel(self._widget)
+        popup._title_bar_styled = True  # borderless -- nothing for the theme hook to style
+        popup.overrideredirect(True)
+        popup.attributes("-topmost", True)
+        label = tk.Label(popup, text=self.text, justify="left", wraplength=self._WRAP,
+                         bg=theme.PALETTE["menu"], fg=theme.PALETTE["text"],
+                         bd=1, relief="solid", padx=8, pady=5)
+        label.pack()
+        x = self._widget.winfo_rootx()
+        y = self._widget.winfo_rooty() + self._widget.winfo_height() + 4
+        popup.geometry(f"+{x}+{y}")
+        self._popup = popup
+
+    def _hide(self, _event=None):
+        self._cancel()
+        if self._popup is not None:
+            self._popup.destroy()
+            self._popup = None

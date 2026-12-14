@@ -1,18 +1,13 @@
-"""Themed drop-in replacements for tkinter.messagebox/simpledialog, so
-confirmation/error/input popups match the app's current dark/light theme
-instead of always rendering in native (always-light) OS dialog chrome.
-
-Call signatures deliberately mirror the stdlib functions they replace (same
-positional args, same return value shapes) so existing call sites only need
-an import swap (`from tkinter import messagebox` -> `from poe2bot.gui import
-dialogs as messagebox`, or call `dialogs.xxx` directly), not a rewrite.
+"""Dark-themed replacements for tkinter.messagebox/simpledialog, whose
+native dialogs are always light. Signatures mirror the stdlib, so callers
+can `from poe2bot.gui import dialogs as messagebox`.
 """
 import tkinter as tk
 from tkinter import ttk
 
 from poe2bot.gui import theme
 
-_WRAPLENGTH = 360   # message/prompt label wrap width, shared by every dialog below
+_WRAPLENGTH = 360   # message/prompt label wrap width
 
 
 def _build_dialog(title, parent):
@@ -55,18 +50,14 @@ def _run_modal(dialog, parent):
 
 
 def _build_prompt_label(dialog, text, pady_bottom=8, anchor=None):
-    """The wrapped message/prompt label every dialog below starts with --
-    only `pady_bottom` (tighter above an input widget than above a button
-    row) and `anchor` (askstring/askfloat left-align rather than center)
-    vary per caller."""
+    """Wrapped message/prompt label at the top of each dialog."""
     label = ttk.Label(dialog, text=text, wraplength=_WRAPLENGTH, justify="left",
                        padding=(16, 16, 16, pady_bottom))
     label.pack(anchor=anchor) if anchor else label.pack()
 
 
 def _build_ok_cancel_buttons(dialog, container, submit):
-    """OK (accent-styled, wired to `submit`) + Cancel (wired to
-    dialog.destroy) button pair -- shared by askstring()/askfloat()."""
+    """OK (calls `submit`) and Cancel (closes) buttons."""
     ttk.Button(container, text="OK", style=theme.ACCENT_BUTTON_STYLE, command=submit).pack(side="left", padx=(0, 6))
     ttk.Button(container, text="Cancel", command=dialog.destroy).pack(side="left")
 
