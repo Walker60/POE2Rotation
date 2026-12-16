@@ -13,7 +13,7 @@ from poe2bot.matching import (
     _close_screen_capture, _condition_override, _fire_gate_passes, _group_gate_passes,
     _hold_override, _invalidate_game_window_size_cache, _max_fire_timeout_ms,
 )
-from poe2bot.models import Condition, ConditionGroup, Rotation, SkillConditionGroup, Step, iter_steps
+from poe2bot.models import GROUP_KIND_NAMES, Condition, ConditionGroup, Rotation, SkillConditionGroup, Step, iter_steps
 
 log = get_logger()
 
@@ -57,6 +57,9 @@ class RotationRunner:
         # id(step) -> {id(timer condition): jitter offset in seconds}, redrawn on
         # each fire. Same lifetime as _step_last_fired. Runner thread only.
         self._step_timer_offsets = {}
+        # entry path -> whether that "if" block's condition passed this pass, for an
+        # Else right after it. Runner thread only; cleared at the start of each pass.
+        self._if_results = {}
         self._thread = None
         self._start_stop_lock = threading.Lock()  # guards start()/stop() only; never held while joining
         # Lap stats logged to Activity after each repeated pass.
@@ -259,6 +262,8 @@ class RotationRunner:
     def _run_once(self, resume_path: Tuple[int, ...] = ()) -> bool:
         """One pass over rotation.steps. `resume_path` is () for a fresh pass, or
         the _current_path left by a pause."""
+        if not resume_path:
+            self._if_results.clear()
         return self._run_entries(self.rotation.steps, "", resume_path, ())
 
     def _run_entries(self, entries: List[Union[Step, ConditionGroup]], group_path_label: str,
@@ -278,13 +283,24 @@ class RotationRunner:
             my_path = path_prefix + (i,)
             child_resume = resume_path[1:] if i == start_index else ()
             if isinstance(entry, ConditionGroup):
-                this_group_label = (f"{group_path_label} > Section Gate {i + 1}"
-                                     if group_path_label else f"Section Gate {i + 1}")
-                if not child_resume or child_resume[0] == 0:
+                kind_name = GROUP_KIND_NAMES.get(entry.kind, "Section Gate")
+                this_group_label = (f"{group_path_label} > {kind_name} {i + 1}"
+                                     if group_path_label else f"{kind_name} {i + 1}")
+                if entry.kind == "while":
+                    if not self._run_while(entry, this_group_label, child_resume, my_path):
+                        return False
+                    continue
+                resuming_inside = bool(child_resume) and child_resume[0] != 0
+                if not resuming_inside:
                     self._current_path = my_path
                     if not self._wait_for_focus_or_stop():
                         return False
-                    if not _group_gate_passes(entry):
+                    if entry.kind == "else":
+                        passed = not self._previous_if_passed(entries, i, path_prefix)
+                    else:
+                        passed = _group_gate_passes(entry)
+                        self._if_results[my_path] = passed
+                    if not passed:
                         if not self._stop_event.is_set():
                             log.info(f"[{self.rotation.name}] {this_group_label.lower()}'s condition not met; skipping")
                             self._notify_activity(f"{this_group_label}: condition not met, skipping")
@@ -297,6 +313,50 @@ class RotationRunner:
                 if not self._run_step(entry, label):
                     return False
         return True
+
+    def _previous_if_passed(self, entries, index: int, path_prefix: Tuple[int, ...]) -> bool:
+        """Whether the "if" block just before entries[index] passed, for an Else.
+        Re-evaluated if it has no recorded result (e.g. after a pause resumed
+        straight into the Else). A missing "if" counts as passed, so a
+        malformed Else does nothing rather than running unconditionally."""
+        previous = entries[index - 1] if index > 0 else None
+        if not (isinstance(previous, ConditionGroup) and previous.kind == "if"):
+            return True
+        prev_path = path_prefix + (index - 1,)
+        if prev_path not in self._if_results:
+            self._if_results[prev_path] = _group_gate_passes(previous)
+        return self._if_results[prev_path]
+
+    def _run_while(self, group: ConditionGroup, label: str, resume_path: Tuple[int, ...],
+                    my_path: Tuple[int, ...]) -> bool:
+        """Run a While Loop: recheck the condition, run the body, repeat until the
+        condition fails. `resume_path` (a pause inside the body) re-enters the
+        body without rechecking, once. Returns False if stopped."""
+        iteration = 0
+        while True:
+            resuming = bool(resume_path) and resume_path[0] != 0
+            if not resuming:
+                self._current_path = my_path
+                if not self._wait_for_focus_or_stop():
+                    return False
+                if not _group_gate_passes(group):
+                    if not self._stop_event.is_set():
+                        if iteration == 0:
+                            self._notify_activity(f"{label}: condition not met, skipping")
+                        else:
+                            self._notify_activity(f"{label}: finished after {iteration} iteration(s)")
+                    return not self._stop_event.is_set()
+            did_work_before = self._pass_did_work
+            self._pass_did_work = False
+            if not self._run_entries(group.entries, label, resume_path, my_path):
+                return False
+            resume_path = ()
+            iteration += 1
+            if not self._pass_did_work:
+                # An empty/fireless body would otherwise spin on the screen check.
+                if self._stop_event.wait(timeout=_IDLE_PASS_FLOOR_S):
+                    return False
+            self._pass_did_work = self._pass_did_work or did_work_before
 
     def _run_step(self, step: Step, label: str) -> bool:
         """Run one Step (enclosing gates already passed). Returns False if stopped."""

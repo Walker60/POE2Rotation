@@ -838,6 +838,9 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
         add_menu.add_separator()
         add_menu.add_command(label="Section Gate (Image)\u2026", command=self._on_add_image_condition_group_clicked)
         add_menu.add_command(label="Section Gate (Pixel)\u2026", command=self._on_add_pixel_condition_group_clicked)
+        add_menu.add_command(label="While Loop (Image)\u2026", command=self._on_add_image_while_clicked)
+        add_menu.add_command(label="While Loop (Pixel)\u2026", command=self._on_add_pixel_while_clicked)
+        add_menu.add_command(label="Else (after selected Section Gate)", command=self._on_add_else_clicked)
         add_button.configure(menu=add_menu)
         Tooltip(add_button,
                 "Conditions decide whether the selected step fires. A new one is added to the selected "
@@ -860,7 +863,11 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
                 "shared Action. Select it, then Add, or drag conditions onto it.\n\n"
                 "Section Gate -- one image/pixel check that runs or skips a whole section of steps. "
                 "Select it and Add Step to put steps inside, or drag steps onto it; drag a gate onto "
-                "another to nest it.")
+                "another to nest it.\n\n"
+                "While Loop -- like a Section Gate, but repeats its steps for as long as the check "
+                "keeps matching (rechecked before every pass).\n\n"
+                "Else -- select a Section Gate and Add > Else: its steps run when that gate's check "
+                "did not pass.")
 
         ttk.Separator(body, orient="horizontal").pack(fill="x", pady=(8, 6))
 
@@ -940,6 +947,25 @@ class App(tk.Tk, RotationListMixin, StepEditorMixin, DragDropMixin,
             match_btns, text="Set Search Area...", command=self._on_set_search_area_clicked)
         self.gate_clear_search_area_btn = ttk.Button(
             match_btns, text="Use Exact Spot", command=self._on_clear_search_area_clicked)
+        # Extra checks ("x or y"): combined with the main one by the Require combo above.
+        self.gate_extra_frame = ttk.Frame(self.gate_summary_row)
+        extra_header = ttk.Frame(self.gate_extra_frame)
+        extra_header.pack(fill="x")
+        ttk.Label(extra_header, text="Also check:").pack(side="left")
+        for text, command in (("Add Image...", lambda: self._on_add_extra_check_clicked("image")),
+                              ("Add Pixel...", lambda: self._on_add_extra_check_clicked("pixel")),
+                              ("Toggle NOT", self._on_toggle_extra_check_not_clicked),
+                              ("Remove", self._on_remove_extra_check_clicked)):
+            ttk.Button(extra_header, text=text, command=command).pack(side="left", padx=(6, 0))
+        self.gate_extra_list = tk.Listbox(
+            self.gate_extra_frame, height=3, exportselection=False, activestyle="none",
+            bg=theme.PALETTE["list"], fg=theme.PALETTE["text"], selectbackground=theme.PALETTE["selected"],
+            selectforeground=theme.PALETTE["text"], highlightthickness=1,
+            highlightbackground=theme.PALETTE["list_border"], relief="flat")
+        self.gate_extra_list.pack(fill="x", pady=(4, 0))
+        Tooltip(self.gate_extra_list,
+                "More checks combined with the one above. Set Require to Any for \"x OR y\", or All "
+                "for \"x AND y\". Remove and re-add to change one.")
         self.gate_match_buttons = (self.gate_recapture_image_btn, self.gate_recapture_pixel_btn,
                                    self.gate_edit_timer_btn, self.gate_set_search_area_btn,
                                    self.gate_clear_search_area_btn)

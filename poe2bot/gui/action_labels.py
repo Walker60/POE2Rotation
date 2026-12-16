@@ -18,6 +18,12 @@ GROUP_CONDITION_ACTION_LABELS = {
     "block": "Skip Section",
 }
 
+# While Loop (ConditionGroup, kind "while") labels.
+WHILE_CONDITION_ACTION_LABELS = {
+    "fire": "Loop While Matching",
+    "block": "Loop While Not Matching",
+}
+
 # Condition Group (SkillConditionGroup) labels. Supports "hold" because the
 # group lives inside one step and can override that step's hold/delay.
 SKILL_GROUP_ACTION_LABELS = {

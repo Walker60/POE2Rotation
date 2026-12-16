@@ -1,6 +1,7 @@
 from poe2bot.gui import dialogs as messagebox
 from poe2bot.gui.action_labels import (
     GROUP_CONDITION_ACTION_LABELS, SKILL_GROUP_ACTION_LABELS, STEP_CONDITION_ACTION_LABELS,
+    WHILE_CONDITION_ACTION_LABELS,
 )
 from poe2bot.models import ConditionGroup
 
@@ -9,6 +10,8 @@ _LABELS_BY_KIND = {
     "condition": STEP_CONDITION_ACTION_LABELS,
     "skill_group": SKILL_GROUP_ACTION_LABELS,
     "rotation_group": GROUP_CONDITION_ACTION_LABELS,
+    "while_group": WHILE_CONDITION_ACTION_LABELS,
+    "else_group": GROUP_CONDITION_ACTION_LABELS,   # unused: an Else has no condition to edit
 }
 _ACTION_BY_LABEL_BY_KIND = {
     kind: {label: action for action, label in labels.items()} for kind, labels in _LABELS_BY_KIND.items()
@@ -20,7 +23,17 @@ _KIND_CAPTIONS = {
     "condition": "Selected: Condition",
     "skill_group": "Selected: Condition Group",
     "rotation_group": "Selected: Section Gate",
+    "while_group": "Selected: While Loop",
+    "else_group": "Selected: Else -- runs its steps when the If just above it did not pass. "
+                  "Nothing to configure.",
 }
+
+_GROUP_EDITOR_KINDS = {"if": "rotation_group", "while": "while_group", "else": "else_group"}
+
+
+def group_editor_kind(group) -> str:
+    """The detail-editor `kind` for a ConditionGroup of any control-flow kind."""
+    return _GROUP_EDITOR_KINDS.get(group.kind, "rotation_group")
 
 
 class GateEditorMixin:
@@ -100,11 +113,12 @@ class GateEditorMixin:
             labels = _LABELS_BY_KIND.get(kind, STEP_CONDITION_ACTION_LABELS)
             self.gate_action_combo.config(values=list(labels.values()))
 
-            if kind == "rotation_group":
+            if kind in ("rotation_group", "while_group"):
                 condition = obj.condition
                 self.gate_name_var.set(condition.name)
                 self.gate_action_var.set(labels.get(condition.action, labels["fire"]))
                 self.gate_negate_var.set(condition.negate)
+                self.gate_match_logic_var.set("Any" if obj.match_logic == "any" else "All")
                 self.gate_confidence_var.set(f"{condition.confidence:.2f}")
                 self.gate_match_summary_var.set(self._condition_summary(condition))
             elif kind == "skill_group":
@@ -148,19 +162,23 @@ class GateEditorMixin:
         self.gate_hold_frame.pack_forget()
         self.gate_summary_row.pack_forget()
         self.gate_nested_hint_label.pack_forget()
+        self.gate_extra_frame.pack_forget()
 
-        if kind in ("condition", "rotation_group"):
+        if kind in ("condition", "rotation_group", "while_group"):
             self.gate_negate_check.pack(side="left")
-        if kind == "skill_group":
+        if kind in ("skill_group", "rotation_group", "while_group"):
             self.gate_match_logic_frame.pack(side="left")
         if kind in ("condition", "skill_group"):
             if action == "fire":
                 self.gate_timeout_frame.pack(side="left")
             elif action == "hold":
                 self.gate_hold_frame.pack(side="left")
-        if kind in ("condition", "rotation_group"):
+        if kind in ("condition", "rotation_group", "while_group"):
             self.gate_summary_row.pack(fill="x", pady=(6, 0))
             self._refresh_gate_match_buttons()
+            if kind in ("rotation_group", "while_group"):
+                self.gate_extra_frame.pack(fill="x", pady=(8, 0), after=self.gate_summary_row.winfo_children()[-1])
+                self._refresh_extra_check_list()
         if kind == "condition" and self._gate_editor_nested:
             self.gate_nested_hint_label.pack(anchor="w", pady=(4, 0))
 
@@ -171,7 +189,7 @@ class GateEditorMixin:
         Search Area/Use Exact Spot for an image condition (Use Exact Spot
         only when it currently searches an area)."""
         kind, obj = self._gate_editor_kind, self._gate_editor_obj
-        condition = obj.condition if kind == "rotation_group" else obj
+        condition = obj.condition if kind in ("rotation_group", "while_group") else obj
         for btn in self.gate_match_buttons:
             btn.pack_forget()
         self.gate_confidence_frame.pack_forget()
@@ -208,6 +226,8 @@ class GateEditorMixin:
             return self._apply_pending_condition_fields(location)
         if kind == "skill_group":
             return self._apply_pending_skill_group_fields(location[:3])
+        if kind == "else_group":
+            return True
         return self._apply_pending_rotation_group_fields(location)
 
     def _find_gate_editor_location(self):
@@ -223,7 +243,7 @@ class GateEditorMixin:
             for i, entry in enumerate(entries):
                 if isinstance(entry, ConditionGroup):
                     if entry is obj:
-                        return "rotation_group", path + (i,)
+                        return group_editor_kind(entry), path + (i,)
                     found = search(entry.entries, path + (i,))
                     if found is not None:
                         return found
@@ -320,8 +340,9 @@ class GateEditorMixin:
         self._clear_gate_form_error()
         condition.confidence = confidence
         condition.name = self.gate_name_var.get().strip()
+        self._group_at(group_path).match_logic = "any" if self.gate_match_logic_var.get() == "Any" else "all"
         condition.negate = self.gate_negate_var.get()
-        condition.action = _ACTION_BY_LABEL_BY_KIND["rotation_group"].get(self.gate_action_var.get(), "fire")
+        condition.action = _ACTION_BY_LABEL_BY_KIND[self._gate_editor_kind].get(self.gate_action_var.get(), "fire")
         self._update_group_row(group_path)
         return True
 

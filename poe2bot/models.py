@@ -15,6 +15,7 @@ VALID_SEARCH_MODES = ("exact", "area")
 VALID_MATCH_LOGIC = ("all", "any")  # how a SkillConditionGroup's children combine
 MAX_REPEAT_COUNT = 50
 MAX_GROUP_NESTING_DEPTH = 5  # sanity cap on Section Gate nesting
+VALID_GROUP_KINDS = ("if", "while", "else")  # see ConditionGroup.kind
 
 
 _T = TypeVar("_T")
@@ -190,9 +191,23 @@ class ConditionGroup:
     """A "Section Gate" in the UI: one image/pixel `condition` with action
     "fire" or "block" decides once per pass whether `entries` run. Entries may
     include nested gates (up to MAX_GROUP_NESTING_DEPTH); a nested gate's
-    entries run only if every enclosing gate passes."""
+    entries run only if every enclosing gate passes.
+
+    `kind` makes it a control-flow block: "if" (the default, the gate above)
+    runs `entries` once when the condition passes; "while" re-runs them for as
+    long as it passes, rechecking before each iteration; "else" has no
+    condition of its own and runs only if the "if" block immediately before it
+    (a sibling) did not pass.
+
+    `extra_conditions` are more image/pixel checks combined with `condition`
+    by `match_logic` ("all" = and, "any" = or); the gate's action (fire/block,
+    taken from `condition`) applies to the combined result, and each check's
+    own `negate` still applies."""
     condition: Condition = field(default_factory=Condition)
     entries: List[Union[Step, "ConditionGroup"]] = field(default_factory=list)
+    kind: str = "if"
+    extra_conditions: List[Condition] = field(default_factory=list)
+    match_logic: str = "all"
 
     @staticmethod
     def from_dict(data: dict) -> "ConditionGroup":
@@ -202,14 +217,19 @@ class ConditionGroup:
             raw_entries = data.get("steps", [])
         return ConditionGroup(
             condition=Condition.from_dict(data.get("condition") or {}),
-            entries=[_step_entry_from_dict(e) for e in raw_entries])
+            entries=[_step_entry_from_dict(e) for e in raw_entries],
+            kind=data.get("kind", "if"),
+            extra_conditions=[Condition.from_dict(c) for c in data.get("extra_conditions", [])],
+            match_logic=data.get("match_logic", "all"))
 
 
 def _step_entry_to_dict(entry) -> dict:
     """Serialize a Step or ConditionGroup with a "type" tag, recursing into
     nested groups. Untagged entries load as Steps."""
     if isinstance(entry, ConditionGroup):
-        return {"type": "group", "condition": asdict(entry.condition),
+        return {"type": "group", "kind": entry.kind, "match_logic": entry.match_logic,
+                "condition": asdict(entry.condition),
+                "extra_conditions": [asdict(c) for c in entry.extra_conditions],
                 "entries": [_step_entry_to_dict(e) for e in entry.entries]}
     return {"type": "step", **entry.to_dict()}
 
@@ -247,6 +267,7 @@ def iter_conditions(entries):
     for entry in entries:
         if isinstance(entry, ConditionGroup):
             yield entry.condition
+            yield from entry.extra_conditions
             yield from iter_conditions(entry.entries)
         else:
             for item in entry.conditions:
@@ -428,6 +449,9 @@ def validate_rotation(rotation: Rotation) -> List[str]:
     return problems
 
 
+GROUP_KIND_NAMES = {"if": "Section Gate", "while": "While Loop", "else": "Else"}
+
+
 def _validate_entries(entries: List[Union[Step, ConditionGroup]], group_path_label: str,
                        depth: int, problems: List[str]) -> None:
     """Validate a Step | ConditionGroup list, recursing into nested groups and
@@ -435,14 +459,31 @@ def _validate_entries(entries: List[Union[Step, ConditionGroup]], group_path_lab
     enclosing gates (e.g. "Section Gate 2 > Section Gate 1"), "" at top level."""
     for i, entry in enumerate(entries, start=1):
         if isinstance(entry, ConditionGroup):
-            this_group_label = (f"{group_path_label} > Section Gate {i}"
-                                 if group_path_label else f"Section Gate {i}")
+            kind_name = GROUP_KIND_NAMES.get(entry.kind, "Section Gate")
+            this_group_label = (f"{group_path_label} > {kind_name} {i}"
+                                 if group_path_label else f"{kind_name} {i}")
+            if entry.kind not in VALID_GROUP_KINDS:
+                problems.append(f"{this_group_label}: kind must be one of {VALID_GROUP_KINDS}.")
             if depth >= MAX_GROUP_NESTING_DEPTH:
                 problems.append(f"{this_group_label}: section gates cannot nest more than "
                                  f"{MAX_GROUP_NESTING_DEPTH} levels deep.")
                 continue  # don't descend further -- avoid a cascade of redundant errors
-            problems.extend(_condition_problems(
-                this_group_label, entry.condition, ("fire", "block"), allow_timer=False))
+            if entry.kind == "else":
+                previous = entries[i - 2] if i >= 2 else None
+                if not (isinstance(previous, ConditionGroup) and previous.kind == "if"):
+                    problems.append(f"{this_group_label}: an Else must come directly after an If "
+                                     f"(Section Gate) at the same level.")
+            else:
+                problems.extend(_condition_problems(
+                    this_group_label, entry.condition, ("fire", "block"), allow_timer=False))
+                if entry.match_logic not in VALID_MATCH_LOGIC:
+                    problems.append(f"{this_group_label}: match logic must be one of {VALID_MATCH_LOGIC}.")
+                for k, extra in enumerate(entry.extra_conditions, start=1):
+                    problems.extend(_condition_match_problems(
+                        f"{this_group_label}, check {k + 1}", extra, allow_timer=False))
+                if entry.kind == "while" and not entry.condition.has_check():
+                    problems.append(f"{this_group_label}: a While Loop needs a calibrated condition, "
+                                     f"otherwise it would never end.")
             _validate_entries(entry.entries, this_group_label, depth + 1, problems)
         else:
             label = f"{group_path_label}, Step {i}" if group_path_label else f"Step {i}"

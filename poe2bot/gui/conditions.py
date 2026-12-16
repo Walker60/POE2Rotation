@@ -2,6 +2,7 @@ import copy
 
 from poe2bot import storage, templates
 from poe2bot.gui import dialogs as messagebox
+from poe2bot.gui.gate_editor import group_editor_kind
 from poe2bot.log_setup import get_logger
 from poe2bot.models import Condition, iter_conditions
 
@@ -175,7 +176,8 @@ class ConditionsMixin:
     def _after_in_place_group_edit(self, group_path):
         self._refresh_steps_tree()
         self.tree.selection_set(self._location_iid(group_path, None))
-        self._populate_gate_editor("rotation_group", self._group_at(group_path))
+        group = self._group_at(group_path)
+        self._populate_gate_editor(group_editor_kind(group), group)
         self._autosave()
 
     def _replacing_condition_applier(self, group_path, step_idx: int, cond_idx: int, subcond_idx,

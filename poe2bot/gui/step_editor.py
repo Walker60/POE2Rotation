@@ -4,6 +4,7 @@ import threading
 import tkinter as tk
 
 from poe2bot.gui import dialogs as messagebox
+from poe2bot.gui.gate_editor import group_editor_kind
 from poe2bot.gui.action_labels import ACTION_LABELS, SKILL_GROUP_ACTION_LABELS
 from poe2bot.gui.controller_map_window import ControllerMapWindow
 from poe2bot.gui.tree_location import Location
@@ -330,7 +331,7 @@ class StepEditorMixin:
                 if isinstance(entry, ConditionGroup):
                     group_path = path + (i,)
                     group_iid = self._location_iid(group_path, None)
-                    self.tree.insert(parent_iid, tk.END, iid=group_iid, text=self._gate_row_text(entry.condition),
+                    self.tree.insert(parent_iid, tk.END, iid=group_iid, text=self._gate_row_text(entry),
                                       values=("", "", "", "", "", ""), open=open_state(entry, bool(entry.entries)))
                     self._steps_tree_row_objs[group_iid] = entry
                     insert_entries(entry.entries, group_path)
@@ -413,11 +414,18 @@ class StepEditorMixin:
         iid = self._location_iid(group_path, None)
         if not self.tree.exists(iid):
             return
-        self.tree.item(iid, text=self._gate_row_text(self._group_at(group_path).condition))
+        self.tree.item(iid, text=self._gate_row_text(self._group_at(group_path)))
 
     @classmethod
-    def _gate_row_text(cls, condition) -> str:
-        return f"Section Gate: {cls._condition_summary(condition)}"
+    def _gate_row_text(cls, group) -> str:
+        if group.kind == "else":
+            return "Else (runs if the If above did not)"
+        name = {"while": "While Loop"}.get(group.kind, "Section Gate")
+        text = f"{name}: {cls._condition_summary(group.condition)}"
+        if group.extra_conditions:
+            joiner = "OR" if group.match_logic == "any" else "AND"
+            text += f"  {joiner} {len(group.extra_conditions)} more"
+        return text
 
     @classmethod
     def _condition_summary(cls, condition) -> str:
@@ -510,7 +518,7 @@ class StepEditorMixin:
                 self._selected_group_ref = group
                 self._selected_skill_group_ref = None
                 self._set_step_panels_visible(False)
-                self._populate_gate_editor("rotation_group", group)
+                self._populate_gate_editor(group_editor_kind(group), group)
                 self.gate_editor_section.set_collapsed(False)
                 self._update_toggle_step_enabled_button()
                 return

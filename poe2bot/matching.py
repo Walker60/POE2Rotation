@@ -277,7 +277,9 @@ def _group_gate_passes(group: ConditionGroup) -> bool:
     """Section Gate check: "fire" runs the section's steps only while the
     condition matches, "block" skips them while it matches. Instant, never
     polls; validation forbids "hold" and timer gates."""
-    matched = _check_condition(group.condition, "condition group")
+    checks = [group.condition] + list(group.extra_conditions)
+    results = (_check_condition(c, "condition group") for c in checks)   # lazy: short-circuits
+    matched = any(results) if group.match_logic == "any" else all(results)
     return (not matched) if group.condition.action == "block" else matched
 
 
