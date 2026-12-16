@@ -235,23 +235,33 @@ class ControllerReader:
     # ---- Windows/XInput backend ---------------------------------------------
 
     def _effective_xinput_index(self):
-        """self._index, unless that slot is our own virtual pad -- then the
-        first other connected slot (rechecked at most once a second, since
-        querying empty XInput slots is slow), or None if there isn't one."""
-        if _virtual_xinput_slot is None or self._index != _virtual_xinput_slot:
-            return self._index
+        """The slot to read: self._index if a real (non-virtual) pad is on it,
+        otherwise the first other connected slot, or None if there isn't one.
+        This lets a pad that Steam Input etc. put on another slot work without
+        setting POE2BOT_CONTROLLER_INDEX. Rescanned at most once a second (or
+        when the target index changes / a read fails), since querying empty
+        XInput slots is slow."""
         now = time.perf_counter()
-        if now - self._fallback_checked_at >= 1.0:
+        if self._index != self._scanned_for_index or now - self._fallback_checked_at >= 1.0:
             self._fallback_checked_at = now
-            others = sorted(connected_xinput_slots() - {_virtual_xinput_slot})
-            self._fallback_slot = others[0] if others else None
+            self._scanned_for_index = self._index
+            candidates = connected_xinput_slots() - {_virtual_xinput_slot}
+            if self._index in candidates:
+                chosen = self._index
+            else:
+                chosen = min(candidates) if candidates else None
+            if chosen != self._fallback_slot:
+                if chosen is not None and chosen != self._index:
+                    log.info(f"no controller on XInput slot {self._index}; reading slot {chosen} instead")
+                self._fallback_slot = chosen
         return self._fallback_slot
 
     def _poll_loop_xinput(self):
         state = _XINPUT_STATE()
         self._fallback_checked_at = 0.0
         self._fallback_slot = None
-        last_slot = self._index
+        self._scanned_for_index = None
+        last_slot = None
         while True:
             time.sleep(POLL_INTERVAL_S)
             slot = self._effective_xinput_index()
@@ -261,6 +271,8 @@ class ControllerReader:
                 last_slot = slot
             if slot is None or _xinput_get_state(slot, ctypes.byref(state)) != _ERROR_SUCCESS:
                 self._handle_disconnected()
+                if slot is not None:
+                    self._scanned_for_index = None  # pad dropped: rescan now; it may have moved slots
                 continue
             self._warned_disconnected.clear()
             gp = state.Gamepad
