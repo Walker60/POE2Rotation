@@ -102,7 +102,14 @@ Two things worth knowing:
 
 - Which physical controller gets mirrored is whatever **Controller index** (Settings →
   Advanced) already points at — the same "which one is your real, physically-held
-  controller" setting the hotkey-capture side of the app already uses.
+  controller" setting the hotkey-capture side of the app already uses. On Windows, if
+  that XInput slot is empty, the first other connected XInput slot is used instead.
+- **Controllers XInput can't see (Windows).** When no Xbox-style (XInput) pad is
+  connected, poe2bot falls back to a bundled SDL3 (`poe2bot/vendor/sdl3/`). SDL3 reads
+  other pads directly, including the **Steam Controller (2026)** without Steam Input
+  emulating an Xbox pad. Its trackpads, grips (L4/L5/R4/R5) and QAM button aren't
+  mapped; bind the standard buttons, or map a grip to a key in Steam. The log shows
+  `SDL controller connected: …` when it picks one up.
 - Analog sticks are pure passthrough (a Step's Key is always a button/trigger name,
   never a stick axis, so there's no rotation input to merge in for them). **Confirmed
   on real Deck hardware**: unlike most generic joysticks, the Deck's own (Steam

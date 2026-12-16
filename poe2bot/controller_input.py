@@ -257,27 +257,44 @@ class ControllerReader:
         return self._fallback_slot
 
     def _poll_loop_xinput(self):
+        """Reads XInput when a real pad is there; otherwise falls back to
+        SDL3 (sdl_gamepad.py) for pads XInput can't see, e.g. a Steam
+        Controller without Steam Input emulating an Xbox pad."""
+        from poe2bot.sdl_gamepad import SdlGamepadSource  # this thread owns every SDL call
+
         state = _XINPUT_STATE()
+        sdl = SdlGamepadSource()
         self._fallback_checked_at = 0.0
         self._fallback_slot = None
         self._scanned_for_index = None
-        last_slot = None
+        last_source = None  # an XInput slot, "sdl", or None
         while True:
             time.sleep(POLL_INTERVAL_S)
             slot = self._effective_xinput_index()
-            if slot != last_slot:
+            source = snap = None
+            if slot is not None:
+                if _xinput_get_state(slot, ctypes.byref(state)) == _ERROR_SUCCESS:
+                    gp = state.Gamepad
+                    source = slot
+                    snap = (gp.wButtons, gp.bLeftTrigger, gp.bRightTrigger,
+                            gp.sThumbLX, gp.sThumbLY, gp.sThumbRX, gp.sThumbRY)
+                else:
+                    self._scanned_for_index = None  # pad dropped: rescan now; it may have moved slots
+            if source is None:
+                snap = sdl.poll()
+                if snap is not None:
+                    source = "sdl"
+            elif last_source == "sdl":
+                sdl.release()
+            if source != last_source:
                 # Switched devices: release whatever was held on the old one.
                 self._release_all_held()
-                last_slot = slot
-            if slot is None or _xinput_get_state(slot, ctypes.byref(state)) != _ERROR_SUCCESS:
+                last_source = source
+            if snap is None:
                 self._handle_disconnected()
-                if slot is not None:
-                    self._scanned_for_index = None  # pad dropped: rescan now; it may have moved slots
                 continue
             self._warned_disconnected.clear()
-            gp = state.Gamepad
-            self._process_snapshot(gp.wButtons, gp.bLeftTrigger, gp.bRightTrigger,
-                                    gp.sThumbLX, gp.sThumbLY, gp.sThumbRX, gp.sThumbRY)
+            self._process_snapshot(*snap)
 
     def _process_snapshot(self, mask: int, left_trigger: int, right_trigger: int,
                            lx: int = 0, ly: int = 0, rx: int = 0, ry: int = 0):
@@ -493,8 +510,8 @@ class ControllerReader:
 
         def warn():
             if _IS_WINDOWS:
-                log.warning(f"controller index {self._index} not connected -- set "
-                            f"POE2BOT_CONTROLLER_INDEX if your real controller is on a different slot")
+                log.warning("no controller found on any XInput slot or through SDL -- check that "
+                            "it is connected and switched on")
             else:
                 log.warning(
                     f"no gamepad found at index {self._index} -- set POE2BOT_CONTROLLER_INDEX if "

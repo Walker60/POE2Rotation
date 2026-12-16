@@ -39,7 +39,11 @@ main_script = os.path.join(SPECPATH, "..", "main.py")
 a = Analysis(
     [main_script],
     pathex=[],
-    binaries=[],
+    # The vendored SDL3.dll (poe2bot/sdl_gamepad.py's fallback controller
+    # reader) is loaded by path via ctypes, so PyInstaller can't find it on
+    # its own. Keep it at the same relative path sdl_gamepad.py looks in.
+    binaries=[(os.path.join(SPECPATH, "..", "poe2bot", "vendor", "sdl3", "SDL3.dll"),
+               os.path.join("poe2bot", "vendor", "sdl3"))],
     # vgamepad (poe2bot/controller.py's virtual-controller output -- see
     # requirements.txt) is only ever imported lazily, deep inside a
     # function, specifically so it's never required just to start the app
